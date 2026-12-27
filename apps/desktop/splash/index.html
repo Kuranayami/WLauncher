@@ -100,16 +100,16 @@
     </style>
   </head>
   <body>
-    <div class="titlebar" onmousedown="if(event.button===0 && !event.target.closest('button')) window.__TAURI__?.core?.invoke('window_start_dragging')">
-      <div class="tb-left">
-        <div class="tb-badge">W</div>
-        <span>WLauncher</span>
-        <span class="tb-ver">0.1.0</span>
+    <div class="titlebar" data-tauri-drag-region onmousedown="if(event.button===0 && !event.target.closest('button')) window.__TAURI__?.window?.getCurrentWindow()?.startDragging()">
+      <div class="tb-left" data-tauri-drag-region>
+        <div class="tb-badge" data-tauri-drag-region>W</div>
+        <span data-tauri-drag-region>WLauncher</span>
+        <span class="tb-ver" data-tauri-drag-region>0.1.0</span>
       </div>
       <div class="tb-btns">
-        <button class="tb-btn" onclick="window.__TAURI__?.core?.invoke('window_minimize')">—</button>
-        <button class="tb-btn" onclick="window.__TAURI__?.core?.invoke('window_toggle_maximize')">□</button>
-        <button class="tb-btn close" onclick="window.__TAURI__?.core?.invoke('window_close')">×</button>
+        <button class="tb-btn" onclick="window.__TAURI__?.window?.getCurrentWindow()?.minimize()">—</button>
+        <button class="tb-btn" onclick="window.__TAURI__?.window?.getCurrentWindow()?.toggleMaximize()">□</button>
+        <button class="tb-btn close" onclick="window.__TAURI__?.window?.getCurrentWindow()?.hide()">×</button>
       </div>
     </div>
     <div class="main">
