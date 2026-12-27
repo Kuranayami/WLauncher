@@ -209,6 +209,17 @@ export class TorrentManager {
         ? `/api/torrents/${infoHash}/files/${fileIndex}/stream?mode=remux`
         : `/api/torrents/${infoHash}/files/${fileIndex}/stream`;
 
+    const isLikelyDualAudio = /dual[\s._-]*audio|multi[\s._-]*audio|eng[\s+&._-]*jpn|jpn[\s+&._-]*eng|sub[\s+&._-]*dub/i.test(
+      `${torrent.name} ${file.name}`
+    );
+    const audioTracks =
+      this.ffmpegPath && (isLikelyDualAudio || ext === '.mkv')
+        ? [
+            { index: 0, label: 'Audio 1 (Sub / Default)', kind: 'sub' as const, isDefault: true },
+            { index: 1, label: 'Audio 2 (Dub / Alt)', kind: 'dub' as const },
+          ]
+        : undefined;
+
     return {
       id: `torrent-${infoHash.slice(0, 10)}-${fileIndex}`,
       title,
@@ -217,6 +228,7 @@ export class TorrentManager {
       streamUrl,
       mimeType: needsRemux && this.ffmpegPath ? 'video/mp4' : mimeType,
       subtitles,
+      audioTracks,
       addedBy,
       addedAt: Date.now(),
     };
@@ -241,17 +253,23 @@ export class TorrentManager {
 
     file.select();
 
-    const query = req.query as { mode?: string };
-    const mode = query.mode;
+    const query = req.query as { mode?: string; audio?: string };
+    const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
+    const mode = query.mode || (audioIdx !== null ? 'remux' : undefined);
     const ext = path.extname(file.name).toLowerCase();
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
+      const mapArgs =
+        audioIdx !== null && audioIdx >= 0 && audioIdx <= 16
+          ? ['-map', '0:v:0', '-map', `0:a:${audioIdx}?`]
+          : [];
       const args =
         mode === 'remux'
           ? [
               '-i',
               'pipe:0',
+              ...mapArgs,
               '-c:v',
               'copy',
               '-c:a',
@@ -269,6 +287,7 @@ export class TorrentManager {
           : [
               '-i',
               'pipe:0',
+              ...mapArgs,
               '-vf',
               'scale=-2:min(720\\,ih)',
               '-c:v',
@@ -328,7 +347,7 @@ export class TorrentManager {
       const end =
         match && match[2]
           ? Math.min(parseInt(match[2], 10), fileSize - 1)
-          : Math.min(start + 4 * 1024 * 1024 - 1, fileSize - 1);
+          : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
 
       if (start >= fileSize || end < start) {
         reply.raw.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });

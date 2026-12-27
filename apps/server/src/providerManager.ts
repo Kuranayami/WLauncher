@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  TorrentAudioTag,
   TorrentProvider,
   TorrentProviderType,
   TorrentSearchResponse,
@@ -38,6 +39,27 @@ function detectQuality(title: string): TorrentSearchResult['quality'] {
   if (/\b720p\b/i.test(t)) return '720p';
   if (/\b480p\b/i.test(t)) return '480p';
   return 'Other';
+}
+
+function detectAudioTag(title: string): TorrentAudioTag {
+  const t = title.toLowerCase();
+  if (
+    /\b(dual[\s._-]*audio|multi[\s._-]*audio|eng[\s+&._-]*jpn|jpn[\s+&._-]*eng|sub[\s+&._-]*dub|dub[\s+&._-]*sub)\b/i.test(
+      t
+    )
+  ) {
+    return 'dual';
+  }
+  if (/\b(eng(?:lish)?[\s._-]*dub|dubbed|\bdub\b)\b/i.test(t)) {
+    return 'dub';
+  }
+  if (
+    /\b(eng(?:lish)?[\s._-]*sub|multi[\s._-]*sub|esub|subbed|\bsub\b|softsub|hardsub)\b/i.test(t) ||
+    /\[(?:subsplease|erai-raws|judas|ember|asw|horriblesubs|varyg|dkb|toons?hub)\]/i.test(t)
+  ) {
+    return 'sub';
+  }
+  return 'other';
 }
 
 function decodeXmlEntities(str: string): string {
@@ -148,6 +170,7 @@ function parseRssOrTorznabXml(
       leechers: Number.isFinite(leechers) ? leechers : undefined,
       publishedAt: pubDate,
       quality: detectQuality(title),
+      audioTag: detectAudioTag(title),
       category,
       infoUrl: comments || (link && !link.startsWith('magnet:') ? link : undefined),
     });
@@ -522,6 +545,7 @@ export class ProviderManager {
           seeders: typeof d.downloads === 'number' ? Math.min(999, Math.max(1, Math.round(d.downloads / 500))) : undefined,
           publishedAt: d.publicdate,
           quality: detectQuality(title),
+          audioTag: detectAudioTag(title),
           category: 'Open Media',
           infoUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
         };

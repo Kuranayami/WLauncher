@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { MediaItem, SubtitleTrack } from '@wlauncher/shared';
+import type { AudioTrack, MediaItem, SubtitleTrack } from '@wlauncher/shared';
 
 export interface RegisteredFile {
   id: string;
@@ -148,6 +148,77 @@ export class MediaManager {
     fs.mkdirSync(this.uploadDir, { recursive: true });
     this.ffmpegPath = detectFfmpeg();
     this.ffprobePath = detectFfprobe();
+  }
+
+  private probeEmbeddedAudioTracks(filePath: string): AudioTrack[] {
+    if (!this.ffprobePath || !this.ffmpegPath) return [];
+    const res = spawnSync(
+      this.ffprobePath,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'a',
+        '-show_entries',
+        'stream=index,codec_name,channels:stream_tags=language,title:stream_disposition=default',
+        '-of',
+        'json',
+        filePath,
+      ],
+      { encoding: 'utf-8', windowsHide: true, timeout: 6000 }
+    );
+    if (res.status !== 0 || !res.stdout) return [];
+
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        streams?: Array<{
+          index: number;
+          codec_name?: string;
+          channels?: number;
+          tags?: { language?: string; title?: string };
+          disposition?: { default?: number };
+        }>;
+      };
+      const tracks: AudioTrack[] = [];
+      for (const stream of parsed.streams ?? []) {
+        const langRaw = (stream.tags?.language || '').toLowerCase();
+        const titleRaw = (stream.tags?.title || '').trim();
+        const combined = `${langRaw} ${titleRaw.toLowerCase()}`;
+
+        let kind: AudioTrack['kind'] = 'other';
+        let niceLang = langRaw ? langRaw.toUpperCase() : 'Audio';
+
+        if (/(jpn|jap|ja|japanese)/.test(combined)) {
+          kind = 'sub';
+          niceLang = 'Japanese (Sub)';
+        } else if (/(eng|en|english|dub)/.test(combined)) {
+          kind = 'dub';
+          niceLang = 'English (Dub)';
+        } else if (/(kor|ko|korean)/.test(combined)) {
+          niceLang = 'Korean';
+        } else if (/(chi|zho|zh|chinese)/.test(combined)) {
+          niceLang = 'Chinese';
+        } else if (/(spa|es|spanish)/.test(combined)) {
+          niceLang = 'Spanish';
+        }
+
+        const label =
+          titleRaw && !titleRaw.toLowerCase().includes(niceLang.toLowerCase())
+            ? `${niceLang} · ${titleRaw}`
+            : niceLang;
+
+        tracks.push({
+          index: stream.index,
+          label,
+          language: stream.tags?.language,
+          kind,
+          isDefault: stream.disposition?.default === 1,
+        });
+      }
+      return tracks;
+    } catch {
+      return [];
+    }
   }
 
   private probeEmbeddedSubtitles(mediaId: string, filePath: string): SubtitleTrack[] {
@@ -332,9 +403,10 @@ export class MediaManager {
       // Ignore folder read failures
     }
 
-    // Also probe embedded MKV/MP4 subtitle streams via ffprobe!
+    // Also probe embedded MKV/MP4 subtitle & audio streams via ffprobe!
     const embedded = this.probeEmbeddedSubtitles(id, resolved);
     subtitles.push(...embedded);
+    const audioTracks = this.probeEmbeddedAudioTracks(resolved);
 
     const needsRemux = ext === '.mkv' || ext === '.avi' || ext === '.ts';
     const streamUrl =
@@ -351,6 +423,7 @@ export class MediaManager {
       filePath: resolved,
       mimeType: needsRemux && this.ffmpegPath ? 'video/mp4' : mimeType,
       subtitles,
+      audioTracks,
       addedBy,
       addedAt: Date.now(),
     };
@@ -395,8 +468,9 @@ export class MediaManager {
       return;
     }
 
-    const query = req.query as { mode?: string; start?: string };
-    const mode = query.mode;
+    const query = req.query as { mode?: string; start?: string; audio?: string };
+    const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
+    const mode = query.mode || (audioIdx !== null ? 'remux' : undefined);
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
       const startSec = Math.max(0, Number(query.start ?? 0) || 0);
@@ -405,6 +479,9 @@ export class MediaManager {
         args.push('-ss', String(startSec));
       }
       args.push('-i', entry.filePath);
+      if (audioIdx !== null && audioIdx >= 0 && audioIdx <= 64) {
+        args.push('-map', '0:v:0', '-map', `0:${audioIdx}`);
+      }
 
       if (mode === 'remux') {
         args.push(
@@ -482,7 +559,7 @@ export class MediaManager {
       const end =
         match && match[2]
           ? Math.min(parseInt(match[2], 10), fileSize - 1)
-          : Math.min(start + 4 * 1024 * 1024 - 1, fileSize - 1);
+          : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
 
       if (start >= fileSize || end < start) {
         reply.raw.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });

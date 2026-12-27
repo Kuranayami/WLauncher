@@ -5,6 +5,7 @@ import {
   FastForward,
   Film,
   HardDriveDownload,
+  Languages,
   Loader2,
   Maximize,
   Minimize,
@@ -95,14 +96,16 @@ export function SyncedPlayer({
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSubId, setActiveSubId] = useState<string>('off');
+  const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(null);
   const [streamMode, setStreamMode] = useState<'default' | 'remux' | 'transcode'>('default');
   const [syncBadge, setSyncBadge] = useState<{ label: string; ok: boolean }>({ label: 'In Sync', ok: true });
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const hideTimerRef = useRef<number | null>(null);
 
-  // Zero-Lag Full Preloader state
-  const [zeroLagEnabled, setZeroLagEnabled] = useState(true);
+  // Fast Smart Buffer is default (1-3s start, zero double-download!).
+  // Optional 100% RAM Cache can be toggled on without competing with <video> bandwidth.
+  const [zeroLagEnabled, setZeroLagEnabled] = useState(false);
   const [preloadedBlobUrl, setPreloadedBlobUrl] = useState<string | null>(null);
   const [preloadState, setPreloadState] = useState<{
     status: 'idle' | 'loading' | 'ready' | 'streaming-only';
@@ -116,6 +119,7 @@ export function SyncedPlayer({
   // Reset per-video state when media changes
   useEffect(() => {
     setStreamMode('default');
+    setSelectedAudioIndex(null);
     setAutoplayBlocked(false);
     setDismissedPreloadOverlay(false);
     setBufferedPct(0);
@@ -127,13 +131,22 @@ export function SyncedPlayer({
     }
   }, [media?.id]);
 
-  // Compute network stream URL
+  // Compute network stream URL (supports mode=remux|transcode and audio=<streamIndex> for Sub/Dub switching)
   const networkStreamUrl = (() => {
     if (!media) return '';
     let url = media.streamUrl;
-    if ((media.sourceType === 'local' || media.sourceType === 'torrent') && streamMode !== 'default') {
-      const clean = url.split('?')[0];
-      url = `${clean}?mode=${streamMode}`;
+    if (media.sourceType === 'local' || media.sourceType === 'torrent') {
+      const [basePath, existingQs] = url.split('?');
+      const params = new URLSearchParams(existingQs || '');
+      if (streamMode !== 'default') {
+        params.set('mode', streamMode);
+      }
+      if (selectedAudioIndex !== null) {
+        params.set('audio', String(selectedAudioIndex));
+        if (!params.has('mode')) params.set('mode', 'remux');
+      }
+      const qs = params.toString();
+      url = qs ? `${basePath}?${qs}` : basePath;
     }
     return resolveMediaUrl(url, serverUrl);
   })();
@@ -254,7 +267,12 @@ export function SyncedPlayer({
     };
   }, [media?.id, networkStreamUrl, zeroLagEnabled]);
 
-  const effectiveVideoSrc = preloadedBlobUrl || networkStreamUrl;
+  // Prevent double-downloading! While optional 100% RAM cache is fetching, don't compete with <video>
+  const effectiveVideoSrc = zeroLagEnabled
+    ? preloadState.status === 'loading'
+      ? ''
+      : preloadedBlobUrl || networkStreamUrl
+    : networkStreamUrl;
 
   // Apply volume & voice ducking
   useEffect(() => {
@@ -456,6 +474,21 @@ export function SyncedPlayer({
     }
   };
 
+  const audioTracks = media?.audioTracks ?? [];
+  const subAudioTrack = audioTracks.find((a) => a.kind === 'sub');
+  const dubAudioTrack = audioTracks.find((a) => a.kind === 'dub');
+  const effectiveAudioIndex =
+    selectedAudioIndex ?? audioTracks.find((a) => a.isDefault)?.index ?? audioTracks[0]?.index ?? null;
+
+  const handleSelectAudioTrack = (trackIndex: number, kind?: 'sub' | 'dub' | 'other') => {
+    setSelectedAudioIndex(trackIndex);
+    if (kind === 'sub' && media && media.subtitles.length > 0) {
+      setActiveSubId(media.subtitles[0].id);
+    } else if (kind === 'dub') {
+      setActiveSubId('off');
+    }
+  };
+
   const readyMembersCount = members.filter((m) => m.readyToPlay).length;
   const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const showPreloadCard =
@@ -571,18 +604,48 @@ export function SyncedPlayer({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {/* Instant SUB / DUB Toggle when Dual-Audio is available */}
+              {subAudioTrack && dubAudioTrack && (
+                <div className="flex items-center bg-black/70 border border-white/15 rounded-lg p-0.5 backdrop-blur">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAudioTrack(subAudioTrack.index, 'sub')}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
+                      effectiveAudioIndex === subAudioTrack.index
+                        ? 'wl-btn-accent'
+                        : 'text-zinc-300 hover:text-white'
+                    }`}
+                    title="Japanese Audio + Subtitles"
+                  >
+                    SUB
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectAudioTrack(dubAudioTrack.index, 'dub')}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
+                      effectiveAudioIndex === dubAudioTrack.index
+                        ? 'wl-btn-accent'
+                        : 'text-zinc-300 hover:text-white'
+                    }`}
+                    title="English Dubbed Audio"
+                  >
+                    DUB
+                  </button>
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => setZeroLagEnabled((v) => !v)}
-                title="Zero-Lag Preload: downloads entire video into browser RAM before watching so seeking & playback have zero lag"
+                title="Optional 100% RAM Cache: downloads full episode into memory for zero-lag seeking (Fast Stream is on by default)"
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border backdrop-blur transition cursor-pointer ${
                   zeroLagEnabled
-                    ? 'bg-cyan-500/20 border-cyan-400/40 text-cyan-200'
-                    : 'bg-black/55 border-white/15 text-slate-400 hover:text-white'
+                    ? 'wl-pill-active'
+                    : 'bg-black/55 border-white/15 text-zinc-400 hover:text-white'
                 }`}
               >
                 <HardDriveDownload className="w-3.5 h-3.5" />
-                <span className="hidden lg:inline">Preload</span>
+                <span className="hidden lg:inline">{zeroLagEnabled ? 'RAM Cache' : 'Fast Stream'}</span>
               </button>
 
               {(media.sourceType === 'local' || media.sourceType === 'torrent') && ffmpegAvailable && (
@@ -835,8 +898,30 @@ export function SyncedPlayer({
                 ))}
               </div>
 
-              {/* Right Controls: Subtitles, Speed, Re-sync, Fullscreen */}
+              {/* Right Controls: Audio (Sub/Dub), Subtitles, Speed, Re-sync, Fullscreen */}
               <div className="flex items-center gap-1.5">
+                {audioTracks.length > 1 && (
+                  <div className="flex items-center bg-white/10 backdrop-blur rounded-lg overflow-hidden border border-white/10">
+                    <Languages className="w-3.5 h-3.5 text-zinc-300 ml-2" />
+                    <select
+                      value={effectiveAudioIndex ?? ''}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        const track = audioTracks.find((a) => a.index === idx);
+                        handleSelectAudioTrack(idx, track?.kind);
+                      }}
+                      title="Select Audio Track (Sub / Dub)"
+                      className="bg-transparent text-[11px] text-zinc-100 px-1.5 py-1 outline-none cursor-pointer max-w-32"
+                    >
+                      {audioTracks.map((a) => (
+                        <option key={a.index} value={a.index} className="bg-[#111113]">
+                          {a.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <input
                   ref={subInputRef}
                   type="file"

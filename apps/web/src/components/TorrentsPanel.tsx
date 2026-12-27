@@ -97,6 +97,7 @@ export function TorrentsPanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProviderFilter, setSelectedProviderFilter] = useState<string>('all');
   const [qualityFilter, setQualityFilter] = useState<string>('All');
+  const [audioFilter, setAudioFilter] = useState<'all' | 'sub' | 'dub' | 'dual'>('all');
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<TorrentSearchResult[]>([]);
   const [providerErrors, setProviderErrors] = useState<TorrentSearchResponse['providerErrors']>([]);
@@ -197,9 +198,14 @@ export function TorrentsPanel({
   }, [contextTitle]);
 
   const filteredResults = useMemo(() => {
-    if (qualityFilter === 'All') return searchResults;
-    return searchResults.filter((r) => r.quality === qualityFilter);
-  }, [searchResults, qualityFilter]);
+    return searchResults.filter((r) => {
+      if (qualityFilter !== 'All' && r.quality !== qualityFilter) return false;
+      if (audioFilter === 'sub') return r.audioTag === 'sub' || r.audioTag === 'dual';
+      if (audioFilter === 'dub') return r.audioTag === 'dub' || r.audioTag === 'dual';
+      if (audioFilter === 'dual') return r.audioTag === 'dual';
+      return true;
+    });
+  }, [searchResults, qualityFilter, audioFilter]);
 
   const selectedResults = useMemo(
     () => filteredResults.filter((r) => selectedResultIds[r.id]),
@@ -527,7 +533,7 @@ export function TorrentsPanel({
               </button>
             </form>
 
-            {/* Quality Filters + Multi-Select Batch Controls */}
+            {/* Quality + English Sub/Dub Filters + Multi-Select Batch Controls */}
             <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
               <div className="flex items-center gap-1.5 flex-wrap">
                 {['All', '4K', '1080p', '720p', 'Batch'].map((q) => (
@@ -537,18 +543,59 @@ export function TorrentsPanel({
                     onClick={() => setQualityFilter(q)}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
                       qualityFilter === q
-                        ? 'bg-violet-600/25 border-violet-500/60 text-white'
-                        : 'bg-[#0b0d14] border-white/10 text-slate-400 hover:text-white'
+                        ? 'wl-pill-active'
+                        : 'wl-bg-input text-zinc-400 hover:text-white'
                     }`}
                   >
                     {q}
                   </button>
                 ))}
+
+                <div className="w-px h-4 bg-white/15 mx-0.5" />
+
+                {[
+                  { id: 'all', label: 'All Audio', keyword: '' },
+                  { id: 'sub', label: 'Eng Sub', keyword: 'English Sub' },
+                  { id: 'dub', label: 'Eng Dub', keyword: 'English Dub' },
+                  { id: 'dual', label: 'Dual (Sub+Dub)', keyword: 'Dual Audio' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setAudioFilter(opt.id as 'all' | 'sub' | 'dub' | 'dual')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
+                      audioFilter === opt.id
+                        ? 'wl-btn-accent border-transparent'
+                        : 'wl-bg-input text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+
+                {audioFilter !== 'all' && searchQuery.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const suffix =
+                        audioFilter === 'dual' ? 'Dual Audio' : audioFilter === 'dub' ? 'Dub' : 'Sub';
+                      const baseQ = searchQuery.replace(/\b(dual audio|english dub|english sub|dub|sub)\b/gi, '').trim();
+                      const nextQ = `${baseQ} ${suffix}`.trim();
+                      setSearchQuery(nextQ);
+                      void runSearch(nextQ, selectedProviderFilter);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-zinc-100 cursor-pointer"
+                    title="Re-run search appending Dub/Sub/Dual Audio keyword"
+                  >
+                    + Re-search with {audioFilter === 'dual' ? 'Dual Audio' : audioFilter === 'dub' ? 'Dub' : 'Sub'}
+                  </button>
+                )}
+
                 {contextTitle && onClearContextTitle && (
                   <button
                     type="button"
                     onClick={onClearContextTitle}
-                    className="text-[11px] text-cyan-300 hover:text-cyan-200 px-2 py-1 cursor-pointer"
+                    className="text-[11px] text-zinc-300 hover:text-white px-2 py-1 cursor-pointer"
                   >
                     Clear &ldquo;{contextTitle}&rdquo; ×
                   </button>
@@ -679,8 +726,23 @@ export function TorrentsPanel({
                         <div className="flex items-center gap-2 flex-wrap">
                           <p className="text-xs font-semibold text-slate-100 break-words">{item.title}</p>
                           {item.quality && item.quality !== 'Other' && (
-                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/10 text-zinc-200 border border-white/15">
                               {item.quality}
+                            </span>
+                          )}
+                          {item.audioTag === 'dual' && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                              DUAL (SUB+DUB)
+                            </span>
+                          )}
+                          {item.audioTag === 'dub' && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                              ENG DUB
+                            </span>
+                          )}
+                          {item.audioTag === 'sub' && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/10 text-zinc-200 border border-white/20">
+                              ENG SUB
                             </span>
                           )}
                         </div>

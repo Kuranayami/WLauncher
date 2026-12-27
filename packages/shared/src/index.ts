@@ -80,6 +80,8 @@ export interface TorrentProvider {
   description?: string;
 }
 
+export type TorrentAudioTag = 'dual' | 'dub' | 'sub' | 'other';
+
 export interface TorrentSearchResult {
   id: string;
   providerId: string;
@@ -91,6 +93,7 @@ export interface TorrentSearchResult {
   leechers?: number;
   publishedAt?: string;
   quality?: '4K' | '1080p' | '720p' | '480p' | 'Batch' | 'Other';
+  audioTag?: TorrentAudioTag;
   category?: string;
   infoUrl?: string;
 }
@@ -109,6 +112,14 @@ export interface SubtitleTrack {
   url: string;
 }
 
+export interface AudioTrack {
+  index: number;
+  label: string;
+  language?: string;
+  kind: 'sub' | 'dub' | 'other';
+  isDefault?: boolean;
+}
+
 export interface MediaItem {
   id: string;
   title: string;
@@ -120,6 +131,7 @@ export interface MediaItem {
   durationSec?: number;
   thumbnailUrl?: string;
   subtitles: SubtitleTrack[];
+  audioTracks?: AudioTrack[];
   addedBy: string;
   addedAt: number;
 }
