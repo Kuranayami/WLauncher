@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import WebTorrent, { type Instance as WebTorrentClient, type Torrent as WebTorrentTorrent } from 'webtorrent';
-import type { MediaItem, SubtitleTrack, TorrentFileInfo, TorrentInfo } from '@wlauncher/shared';
-import { assToVtt, srtToVtt } from './mediaManager.js';
+import WebTorrent, { type Instance as WebTorrentClient, type Torrent as WebTorrentTorrent, type TorrentFile } from 'webtorrent';
+import type { AudioTrack, MediaItem, SubtitleTrack, TorrentFileInfo, TorrentInfo } from '@wlauncher/shared';
+import { assToVtt, classifyAudioStream, shiftVttTimestamps, srtToVtt } from './mediaManager.js';
+
+const execFileAsync = promisify(execFile);
 
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.ts', '.ogv']);
 const SUB_EXTS = new Set(['.vtt', '.srt', '.ass', '.ssa']);
@@ -32,15 +35,115 @@ export class TorrentManager {
   private client: WebTorrentClient;
   private downloadDir: string;
   private readonly ffmpegPath: string | null;
+  private readonly ffprobePath: string | null;
+  private readonly port: number;
+  private metaCache = new Map<string, { durationSec?: number; audioTracks?: AudioTrack[] }>();
 
-  constructor(downloadDir: string, ffmpegPath: string | null) {
+  constructor(downloadDir: string, ffmpegPath: string | null, ffprobePath: string | null = null, port = 4000) {
     this.downloadDir = downloadDir;
     this.ffmpegPath = ffmpegPath;
+    this.ffprobePath = ffprobePath;
+    this.port = port;
     fs.mkdirSync(downloadDir, { recursive: true });
     this.client = new WebTorrent({ utp: false });
     this.client.on('error', (err) => {
       console.error('[TorrentManager] client error:', err);
     });
+  }
+
+  private prioritizeFileForStreaming(torrent: WebTorrentTorrent, file: TorrentFile): void {
+    file.select();
+    const pieceLen = torrent.pieceLength;
+    const offset = file.offset ?? 0;
+    if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
+    try {
+      const firstPiece = Math.floor(offset / pieceLen);
+      const headerPieces = Math.min(Math.ceil((6 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
+      torrent.critical(firstPiece, firstPiece + Math.max(0, headerPieces));
+
+      // Also prioritize last ~2 MB (MKV Cues seek table / MP4 moov atom) so seeking works immediately!
+      const lastPiece = Math.floor((offset + Math.max(0, file.length - 1)) / pieceLen);
+      const tailStartPiece = Math.max(firstPiece, Math.floor((offset + Math.max(0, file.length - 2 * 1024 * 1024)) / pieceLen));
+      if (lastPiece >= tailStartPiece) {
+        torrent.critical(tailStartPiece, lastPiece);
+      }
+    } catch {
+      // ignore piece range errors
+    }
+  }
+
+  async probeFileMeta(
+    infoHash: string,
+    fileIndex: number,
+    timeoutMs = 5000
+  ): Promise<{ durationSec?: number; audioTracks?: AudioTrack[] }> {
+    const cacheKey = `${infoHash.toLowerCase()}:${fileIndex}`;
+    const cached = this.metaCache.get(cacheKey);
+    if (cached && cached.durationSec) return cached;
+    if (!this.ffprobePath) return {};
+
+    const torrent = await this.client.get(infoHash);
+    if (!torrent) return {};
+    const file = torrent.files[fileIndex];
+    if (!file) return {};
+    this.prioritizeFileForStreaming(torrent, file);
+
+    const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${infoHash}/files/${fileIndex}/stream?raw=1`;
+    try {
+      const { stdout } = await execFileAsync(
+        this.ffprobePath,
+        [
+          '-v',
+          'error',
+          '-probesize',
+          '2M',
+          '-analyzeduration',
+          '1500000',
+          '-show_entries',
+          'format=duration:stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default',
+          '-of',
+          'json',
+          rawUrl,
+        ],
+        { encoding: 'utf-8', windowsHide: true, timeout: timeoutMs }
+      );
+      if (!stdout) return {};
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
+        streams?: Array<{
+          index: number;
+          codec_type?: string;
+          tags?: { language?: string; title?: string };
+          disposition?: { default?: number };
+        }>;
+      };
+      const rawDur = Number(parsed.format?.duration);
+      const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : undefined;
+      const audioTracks: AudioTrack[] = [];
+      let audioPos = 0;
+      for (const stream of parsed.streams ?? []) {
+        if (stream.codec_type !== 'audio') continue;
+        audioTracks.push(
+          classifyAudioStream(
+            audioPos,
+            stream.tags?.language,
+            stream.tags?.title,
+            stream.disposition?.default === 1
+          )
+        );
+        audioPos += 1;
+      }
+      const meta = {
+        durationSec,
+        audioTracks: audioTracks.length > 0 ? audioTracks : undefined,
+      };
+      if (meta.durationSec) {
+        this.metaCache.set(cacheKey, meta);
+      }
+      return meta;
+    } catch {
+      return {};
+    }
   }
 
   setDownloadDir(dir: string): void {
@@ -181,8 +284,8 @@ export class TorrentManager {
     const file = torrent.files[fileIndex];
     if (!file) throw new Error('File index not found in torrent.');
 
-    // Prioritize this selected episode for immediate streaming
-    file.select();
+    // Prioritize header + MKV Cues seek table for immediate streaming & fast-forward
+    this.prioritizeFileForStreaming(torrent, file);
 
     const ext = path.extname(file.name).toLowerCase();
     const title = path.basename(file.name, ext);
@@ -209,16 +312,21 @@ export class TorrentManager {
         ? `/api/torrents/${infoHash}/files/${fileIndex}/stream?mode=remux`
         : `/api/torrents/${infoHash}/files/${fileIndex}/stream`;
 
+    // Quick ffprobe over localhost HTTP Range to grab exact duration + real Sub/Dub track labels
+    const probed = await this.probeFileMeta(infoHash, fileIndex, 4000);
+
     const isLikelyDualAudio = /dual[\s._-]*audio|multi[\s._-]*audio|eng[\s+&._-]*jpn|jpn[\s+&._-]*eng|sub[\s+&._-]*dub/i.test(
       `${torrent.name} ${file.name}`
     );
     const audioTracks =
-      this.ffmpegPath && (isLikelyDualAudio || ext === '.mkv')
-        ? [
-            { index: 0, label: 'Audio 1 (Sub / Default)', kind: 'sub' as const, isDefault: true },
-            { index: 1, label: 'Audio 2 (Dub / Alt)', kind: 'dub' as const },
-          ]
-        : undefined;
+      probed.audioTracks && probed.audioTracks.length > 0
+        ? probed.audioTracks
+        : this.ffmpegPath && (isLikelyDualAudio || ext === '.mkv')
+          ? [
+              { index: 0, label: 'Audio 1 (Sub / Default)', kind: 'sub' as const, isDefault: true },
+              { index: 1, label: 'Audio 2 (Dub / Alt)', kind: 'dub' as const },
+            ]
+          : undefined;
 
     return {
       id: `torrent-${infoHash.slice(0, 10)}-${fileIndex}`,
@@ -227,6 +335,7 @@ export class TorrentManager {
       sourceType: 'torrent',
       streamUrl,
       mimeType: needsRemux && this.ffmpegPath ? 'video/mp4' : mimeType,
+      durationSec: probed.durationSec,
       subtitles,
       audioTracks,
       addedBy,
@@ -251,68 +360,106 @@ export class TorrentManager {
       return;
     }
 
-    file.select();
+    this.prioritizeFileForStreaming(torrent, file);
 
-    const query = req.query as { mode?: string; audio?: string };
+    const query = req.query as { mode?: string; audio?: string; start?: string; raw?: string };
+    const isRaw = query.raw === '1';
     const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
-    const mode = query.mode || (audioIdx !== null ? 'remux' : undefined);
+    const mode = isRaw ? undefined : query.mode || (audioIdx !== null ? 'remux' : undefined);
     const ext = path.extname(file.name).toLowerCase();
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
-      const mapArgs =
-        audioIdx !== null && audioIdx >= 0 && audioIdx <= 16
-          ? ['-map', '0:v:0', '-map', `0:a:${audioIdx}?`]
-          : [];
-      const args =
-        mode === 'remux'
-          ? [
-              '-i',
-              'pipe:0',
-              ...mapArgs,
-              '-c:v',
-              'copy',
-              '-c:a',
-              'aac',
-              '-b:a',
-              '192k',
-              '-ac',
-              '2',
-              '-movflags',
-              'frag_keyframe+empty_moov+default_base_moof',
-              '-f',
-              'mp4',
-              'pipe:1',
-            ]
-          : [
-              '-i',
-              'pipe:0',
-              ...mapArgs,
-              '-vf',
-              'scale=-2:min(720\\,ih)',
-              '-c:v',
-              'libx264',
-              '-preset',
-              'veryfast',
-              '-crf',
-              '23',
-              '-pix_fmt',
-              'yuv420p',
-              '-c:a',
-              'aac',
-              '-b:a',
-              '128k',
-              '-ac',
-              '2',
-              '-movflags',
-              'frag_keyframe+empty_moov+default_base_moof',
-              '-f',
-              'mp4',
-              'pipe:1',
-            ];
+      const startSec = Math.max(0, Number(query.start ?? 0) || 0);
+      const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${infoHash}/files/${fileIndex}/stream?raw=1`;
+      const targetAudio = audioIdx !== null && audioIdx >= 0 && audioIdx <= 16 ? audioIdx : 0;
+
+      const args: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-reconnect',
+        '1',
+        '-reconnect_streamed',
+        '1',
+        '-reconnect_delay_max',
+        '2',
+        '-seekable',
+        '1',
+        '-probesize',
+        '2M',
+        '-analyzeduration',
+        '1500000',
+      ];
+      if (startSec > 0) {
+        args.push('-ss', String(startSec));
+      }
+      args.push(
+        '-i',
+        rawUrl,
+        '-sn',
+        '-dn',
+        '-fflags',
+        '+genpts+discardcorrupt',
+        '-avoid_negative_ts',
+        'make_zero',
+        '-map',
+        '0:v:0',
+        '-map',
+        `0:a:${targetAudio}?`
+      );
+
+      if (mode === 'remux') {
+        args.push(
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ac',
+          '2',
+          '-muxdelay',
+          '0',
+          '-muxpreload',
+          '0',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          'pipe:1'
+        );
+      } else {
+        args.push(
+          '-vf',
+          'scale=-2:min(720\\,ih)',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '23',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-ac',
+          '2',
+          '-muxdelay',
+          '0',
+          '-muxpreload',
+          '0',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          'pipe:1'
+        );
+      }
 
       const ff = spawn(this.ffmpegPath, args, { windowsHide: true });
-      const readStream = file.createReadStream();
 
       reply.hijack();
       reply.raw.writeHead(200, {
@@ -321,14 +468,10 @@ export class TorrentManager {
         'Access-Control-Allow-Origin': '*',
       });
 
-      readStream.pipe(ff.stdin);
       ff.stdout.pipe(reply.raw);
       ff.stderr.resume();
-      ff.stdin.on('error', () => {});
-      readStream.on('error', () => {});
 
       const cleanup = () => {
-        readStream.destroy();
         if (!ff.killed) ff.kill('SIGKILL');
       };
       req.raw.on('close', cleanup);
@@ -341,13 +484,26 @@ export class TorrentManager {
     const range = req.headers.range;
     reply.hijack();
 
+    if (req.method === 'HEAD') {
+      reply.raw.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': mimeType,
+        'Access-Control-Allow-Origin': '*',
+      });
+      reply.raw.end();
+      return;
+    }
+
     if (range) {
       const match = range.match(/bytes=(\d*)-(\d*)/);
       const start = match && match[1] ? parseInt(match[1], 10) : 0;
       const end =
         match && match[2]
           ? Math.min(parseInt(match[2], 10), fileSize - 1)
-          : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
+          : isRaw
+            ? fileSize - 1
+            : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
 
       if (start >= fileSize || end < start) {
         reply.raw.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
@@ -410,13 +566,14 @@ export class TorrentManager {
     }
     const raw = Buffer.concat(chunks).toString('utf-8');
     const ext = path.extname(file.name).toLowerCase();
-    const query = req.query as { format?: string };
+    const query = req.query as { format?: string; offset?: string };
+    const offsetSec = Math.max(0, Number(query.offset ?? 0) || 0);
 
     if (query.format === 'vtt') {
       let vtt = raw;
       if (ext === '.srt') vtt = srtToVtt(raw);
       else if (ext === '.ass' || ext === '.ssa') vtt = assToVtt(raw);
-      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(vtt);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(shiftVttTimestamps(vtt, offsetSec));
       return;
     }
 

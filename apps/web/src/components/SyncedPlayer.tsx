@@ -26,6 +26,7 @@ import {
   calculateDriftCorrection,
   computeExpectedPositionSec,
   formatTimeSec,
+  type AudioTrack,
   type MediaItem,
   type PlaybackCommand,
   type PlaybackState,
@@ -92,6 +93,10 @@ export function SyncedPlayer({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [bufferedPct, setBufferedPct] = useState(0);
+  const [streamStartOffset, setStreamStartOffset] = useState(0);
+  const [scrubSec, setScrubSec] = useState<number | null>(null);
+  const [isSeekingStream, setIsSeekingStream] = useState(false);
+  const [probedMeta, setProbedMeta] = useState<{ durationSec?: number; audioTracks?: AudioTrack[] } | null>(null);
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -120,6 +125,12 @@ export function SyncedPlayer({
   useEffect(() => {
     setStreamMode('default');
     setSelectedAudioIndex(null);
+    setStreamStartOffset(0);
+    setScrubSec(null);
+    setIsSeekingStream(false);
+    setProbedMeta(null);
+    setCurrentTime(0);
+    setDuration(media?.durationSec ?? 0);
     setAutoplayBlocked(false);
     setDismissedPreloadOverlay(false);
     setBufferedPct(0);
@@ -131,7 +142,71 @@ export function SyncedPlayer({
     }
   }, [media?.id]);
 
-  // Compute network stream URL (supports mode=remux|transcode and audio=<streamIndex> for Sub/Dub switching)
+  // Background probe for torrent duration & real audio track names if not yet available at open
+  useEffect(() => {
+    if (!media || media.sourceType !== 'torrent' || media.durationSec) return;
+    const m = media.streamUrl.match(/\/api\/torrents\/([^/]+)\/files\/(\d+)\/stream/);
+    if (!m) return;
+    const [, infoHash, fileIndex] = m;
+    let cancelled = false;
+    const timers: number[] = [];
+
+    const fetchMeta = async () => {
+      try {
+        const base = getApiBaseUrl(serverUrl);
+        const res = await fetch(`${base}/api/torrents/${infoHash}/files/${fileIndex}/meta`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { durationSec?: number; audioTracks?: AudioTrack[] };
+        if (cancelled) return;
+        if (data.durationSec || (data.audioTracks && data.audioTracks.length > 0)) {
+          setProbedMeta((prev) => ({
+            durationSec: data.durationSec || prev?.durationSec,
+            audioTracks: data.audioTracks?.length ? data.audioTracks : prev?.audioTracks,
+          }));
+        }
+        return Boolean(data.durationSec);
+      } catch {
+        return false;
+      }
+    };
+
+    void (async () => {
+      const ok1 = await fetchMeta();
+      if (ok1 || cancelled) return;
+      timers.push(
+        window.setTimeout(async () => {
+          const ok2 = await fetchMeta();
+          if (ok2 || cancelled) return;
+          timers.push(
+            window.setTimeout(() => {
+              void fetchMeta();
+            }, 6000)
+          );
+        }, 3000)
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [media?.id, media?.durationSec, media?.sourceType, media?.streamUrl, serverUrl]);
+
+  const isServerSeekStream =
+    Boolean(media) &&
+    (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
+    (streamMode === 'remux' ||
+      streamMode === 'transcode' ||
+      selectedAudioIndex !== null ||
+      media!.streamUrl.includes('mode=remux') ||
+      media!.streamUrl.includes('mode=transcode'));
+
+  const effectiveOffset = isServerSeekStream ? streamStartOffset : 0;
+  const totalDuration = Math.max(probedMeta?.durationSec || 0, media?.durationSec || 0, duration || 0);
+
+  const getRealCurrentTime = () => effectiveOffset + (videoRef.current?.currentTime ?? 0);
+
+  // Compute network stream URL (supports mode=remux|transcode, audio=<idx> for Sub/Dub, and start=<sec> for instant FFmpeg seeking)
   const networkStreamUrl = (() => {
     if (!media) return '';
     let url = media.streamUrl;
@@ -144,6 +219,9 @@ export function SyncedPlayer({
       if (selectedAudioIndex !== null) {
         params.set('audio', String(selectedAudioIndex));
         if (!params.has('mode')) params.set('mode', 'remux');
+      }
+      if (isServerSeekStream && streamStartOffset > 0) {
+        params.set('start', String(Math.floor(streamStartOffset)));
       }
       const qs = params.toString();
       url = qs ? `${basePath}?${qs}` : basePath;
@@ -300,7 +378,17 @@ export function SyncedPlayer({
     onCommand({ action: 'seek', positionSec: seekTriggerSec.sec });
   }, [seekTriggerSec?.seq]);
 
-  // Authoritative sync effect whenever server playback state updates or src swaps to preloaded blob
+  const isLocalTimeBuffered = (video: HTMLVideoElement, localTarget: number): boolean => {
+    if (localTarget < 0 || video.buffered.length === 0) return false;
+    for (let i = 0; i < video.buffered.length; i++) {
+      if (localTarget >= video.buffered.start(i) - 0.5 && localTarget <= video.buffered.end(i) + 1.5) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Authoritative sync effect whenever server playback state updates or src swaps
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !media) return;
@@ -308,12 +396,41 @@ export function SyncedPlayer({
     const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
     isApplyingSyncRef.current = true;
 
-    const drift = Math.abs(video.currentTime - expected);
-    if (Number.isFinite(expected) && drift > 0.35) {
-      try {
-        video.currentTime = expected;
-      } catch {
-        // video metadata not loaded yet
+    if (Number.isFinite(expected)) {
+      if (isServerSeekStream) {
+        const realCurrent = streamStartOffset + video.currentTime;
+        const drift = Math.abs(realCurrent - expected);
+        if (drift > 0.6) {
+          const localTarget = expected - streamStartOffset;
+          if (video.readyState >= 1 && isLocalTimeBuffered(video, localTarget)) {
+            try {
+              video.currentTime = Math.max(0, localTarget);
+            } catch {
+              // metadata not loaded yet
+            }
+          } else {
+            const nextStart = Math.max(0, Math.floor(expected));
+            const deltaFromStart = Math.abs(nextStart - streamStartOffset);
+            const shouldRestartStream =
+              video.readyState >= 2 ? deltaFromStart >= 3 : deltaFromStart >= 6;
+            if (shouldRestartStream) {
+              setIsSeekingStream(true);
+              setStreamStartOffset(nextStart);
+              setCurrentTime(nextStart);
+              isApplyingSyncRef.current = false;
+              return;
+            }
+          }
+        }
+      } else {
+        const drift = Math.abs(video.currentTime - expected);
+        if (drift > 0.35) {
+          try {
+            video.currentTime = expected;
+          } catch {
+            // video metadata not loaded yet
+          }
+        }
       }
     }
 
@@ -333,7 +450,7 @@ export function SyncedPlayer({
     }, 300);
 
     return () => window.clearTimeout(timer);
-  }, [playback, clockOffsetMs, media?.id, effectiveVideoSrc]);
+  }, [playback, clockOffsetMs, media?.id, effectiveVideoSrc, isServerSeekStream, streamStartOffset]);
 
   // Periodic drift correction while playing
   useEffect(() => {
@@ -347,7 +464,8 @@ export function SyncedPlayer({
       if (!video || video.readyState < 2) return;
 
       const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
-      const correction = calculateDriftCorrection(video.currentTime, expected, playback.playbackRate || 1);
+      const realTime = (isServerSeekStream ? streamStartOffset : 0) + video.currentTime;
+      const correction = calculateDriftCorrection(realTime, expected, playback.playbackRate || 1);
       const ms = Math.round(Math.abs(correction.driftSec) * 1000);
 
       if (correction.action === 'none') {
@@ -360,7 +478,19 @@ export function SyncedPlayer({
         setSyncBadge({ label: `Catching up (${ms}ms)`, ok: true });
       } else {
         isApplyingSyncRef.current = true;
-        video.currentTime = correction.targetPositionSec;
+        if (isServerSeekStream) {
+          const localTarget = correction.targetPositionSec - streamStartOffset;
+          if (isLocalTimeBuffered(video, localTarget)) {
+            video.currentTime = Math.max(0, localTarget);
+          } else if (Math.abs(correction.driftSec) > 3.5) {
+            const nextStart = Math.max(0, Math.floor(correction.targetPositionSec));
+            setIsSeekingStream(true);
+            setStreamStartOffset(nextStart);
+            setCurrentTime(nextStart);
+          }
+        } else {
+          video.currentTime = correction.targetPositionSec;
+        }
         video.playbackRate = playback.playbackRate || 1;
         setSyncBadge({ label: `Re-synced`, ok: false });
         window.setTimeout(() => {
@@ -370,7 +500,7 @@ export function SyncedPlayer({
     }, 2000);
 
     return () => window.clearInterval(interval);
-  }, [media, playback, clockOffsetMs]);
+  }, [media, playback, clockOffsetMs, isServerSeekStream, streamStartOffset]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -416,7 +546,7 @@ export function SyncedPlayer({
       return;
     }
     if (!canControl) return;
-    const pos = videoRef.current?.currentTime ?? playback.positionSec;
+    const pos = videoRef.current ? getRealCurrentTime() : playback.positionSec;
     onCommand({
       action: playback.status === 'playing' ? 'pause' : 'play',
       positionSec: pos,
@@ -424,16 +554,31 @@ export function SyncedPlayer({
   };
 
   const seekBy = (deltaSec: number) => {
-    if (!canControl || !media || !videoRef.current) return;
-    const next = Math.max(0, Math.min(duration || 999999, videoRef.current.currentTime + deltaSec));
+    if (!canControl || !media) return;
+    const base = videoRef.current ? getRealCurrentTime() : currentTime;
+    const rawTarget = Math.max(0, base + deltaSec);
+    const next = totalDuration > 0 ? Math.min(totalDuration, rawTarget) : rawTarget;
+    setCurrentTime(next);
     onCommand({ action: 'seek', positionSec: next });
   };
 
-  const handleSeekBar = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const commitSeek = (targetSec: number) => {
+    if (!canControl || !media) return;
+    const clamped = Math.max(0, totalDuration > 0 ? Math.min(totalDuration, targetSec) : targetSec);
+    setScrubSec(null);
+    setCurrentTime(clamped);
+    onCommand({ action: 'seek', positionSec: clamped });
+  };
+
+  const handleSeekBarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!canControl || !media) return;
     const next = Number(e.target.value);
-    setCurrentTime(next);
-    onCommand({ action: 'seek', positionSec: next });
+    setScrubSec(next);
+    // For direct local/MP4 streams (no server FFmpeg restart), seek immediately on click/drag
+    if (!isServerSeekStream) {
+      setCurrentTime(next);
+      onCommand({ action: 'seek', positionSec: next });
+    }
   };
 
   const toggleFullscreen = () => {
@@ -463,9 +608,12 @@ export function SyncedPlayer({
       setBufferedPct(100);
       return;
     }
-    if (!v.duration || !Number.isFinite(v.duration) || v.buffered.length === 0) return;
+    if (v.buffered.length === 0) return;
     const end = v.buffered.end(v.buffered.length - 1);
-    const pct = Math.min(100, Math.round((end / v.duration) * 100));
+    const denom = totalDuration || (Number.isFinite(v.duration) ? v.duration : 0);
+    if (!denom || !Number.isFinite(denom)) return;
+    const realEnd = effectiveOffset + end;
+    const pct = Math.min(100, Math.round((realEnd / denom) * 100));
     setBufferedPct(pct);
     const ahead = end - v.currentTime;
     if (preloadState.status === 'streaming-only' && Math.abs(pct - lastReportedPctRef.current) >= 15) {
@@ -474,13 +622,18 @@ export function SyncedPlayer({
     }
   };
 
-  const audioTracks = media?.audioTracks ?? [];
+  const audioTracks = probedMeta?.audioTracks?.length ? probedMeta.audioTracks : media?.audioTracks ?? [];
   const subAudioTrack = audioTracks.find((a) => a.kind === 'sub');
   const dubAudioTrack = audioTracks.find((a) => a.kind === 'dub');
   const effectiveAudioIndex =
     selectedAudioIndex ?? audioTracks.find((a) => a.isDefault)?.index ?? audioTracks[0]?.index ?? null;
 
   const handleSelectAudioTrack = (trackIndex: number, kind?: 'sub' | 'dub' | 'other') => {
+    const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
+    if (resumeSec > 1) {
+      setStreamStartOffset(resumeSec);
+      setIsSeekingStream(true);
+    }
     setSelectedAudioIndex(trackIndex);
     if (kind === 'sub' && media && media.subtitles.length > 0) {
       setActiveSubId(media.subtitles[0].id);
@@ -489,8 +642,30 @@ export function SyncedPlayer({
     }
   };
 
+  const handleChangeStreamMode = (nextMode: 'default' | 'remux' | 'transcode') => {
+    const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
+    if (nextMode !== 'default' && resumeSec > 1) {
+      setStreamStartOffset(resumeSec);
+      setIsSeekingStream(true);
+    } else if (nextMode === 'default') {
+      setStreamStartOffset(0);
+    }
+    setStreamMode(nextMode);
+  };
+
+  const resolveSubtitleUrl = (rawUrl: string): string => {
+    let url = rawUrl;
+    if (effectiveOffset > 0 && url.startsWith('/api/')) {
+      const sep = url.includes('?') ? '&' : '?';
+      url = `${url}${sep}offset=${Math.floor(effectiveOffset)}`;
+    }
+    return resolveMediaUrl(url, serverUrl);
+  };
+
   const readyMembersCount = members.filter((m) => m.readyToPlay).length;
-  const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const displayTime = scrubSec ?? currentTime;
+  const sliderMax = totalDuration > 0 ? totalDuration : Math.max(displayTime + 30, 100);
+  const playedPct = sliderMax > 0 ? Math.min(100, (displayTime / sliderMax) * 100) : 0;
   const showPreloadCard =
     Boolean(media) &&
     preloadState.status === 'loading' &&
@@ -518,29 +693,46 @@ export function SyncedPlayer({
             onClick={togglePlay}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
-              setDuration(Number.isFinite(v.duration) ? v.duration : 0);
-              const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
-              if (expected > 0.5 && Number.isFinite(expected)) {
-                try {
-                  v.currentTime = expected;
-                } catch {
-                  // ignore
+              setIsSeekingStream(false);
+              if (Number.isFinite(v.duration) && v.duration > 0) {
+                setDuration((prev) => (isServerSeekStream ? Math.max(prev, effectiveOffset + v.duration) : v.duration));
+              }
+              if (!isServerSeekStream) {
+                const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+                if (expected > 0.5 && Number.isFinite(expected)) {
+                  try {
+                    v.currentTime = expected;
+                  } catch {
+                    // ignore
+                  }
                 }
               }
               if (playback.status === 'playing') {
                 v.play().catch(() => setAutoplayBlocked(true));
               }
             }}
+            onDurationChange={(e) => {
+              const v = e.currentTarget;
+              if (Number.isFinite(v.duration) && v.duration > 0) {
+                setDuration((prev) => (isServerSeekStream ? Math.max(prev, effectiveOffset + v.duration) : v.duration));
+              }
+            }}
             onProgress={(e) => updateNativeBuffer(e.currentTarget)}
             onTimeUpdate={(e) => {
-              const t = e.currentTarget.currentTime;
-              setCurrentTime(t);
-              onTimeUpdateExternal?.(t);
+              const realTime = effectiveOffset + e.currentTarget.currentTime;
+              setCurrentTime(realTime);
+              onTimeUpdateExternal?.(realTime);
               updateNativeBuffer(e.currentTarget);
             }}
             onWaiting={() => onBufferingChange(true)}
-            onPlaying={() => onBufferingChange(false, undefined, true)}
-            onCanPlay={() => onBufferingChange(false, undefined, true)}
+            onPlaying={() => {
+              setIsSeekingStream(false);
+              onBufferingChange(false, undefined, true);
+            }}
+            onCanPlay={() => {
+              setIsSeekingStream(false);
+              onBufferingChange(false, undefined, true);
+            }}
             onEnded={() => {
               if (canControl && queueCount > 0) {
                 onNextInQueue();
@@ -550,15 +742,25 @@ export function SyncedPlayer({
           >
             {media.subtitles.map((sub) => (
               <track
-                key={sub.id}
+                key={`${sub.id}-${effectiveOffset}`}
                 id={sub.id}
                 kind="subtitles"
                 label={sub.label}
-                src={resolveMediaUrl(sub.url, serverUrl)}
+                src={resolveSubtitleUrl(sub.url)}
                 default={sub.id === activeSubId}
               />
             ))}
           </video>
+
+          {/* Subtle center indicator while server-side FFmpeg jumps to a new timestamp */}
+          {isSeekingStream && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
+              <div className="px-4 py-2 rounded-xl bg-black/80 border border-white/15 backdrop-blur flex items-center gap-2 text-xs font-semibold text-white shadow-xl">
+                <Loader2 className="w-4 h-4 animate-spin text-zinc-200" />
+                <span>Jumping to {formatTimeSec(effectiveOffset)}…</span>
+              </div>
+            </div>
+          )}
 
           {/* Top Cinema Glass HUD */}
           <div
@@ -651,7 +853,7 @@ export function SyncedPlayer({
               {(media.sourceType === 'local' || media.sourceType === 'torrent') && ffmpegAvailable && (
                 <select
                   value={streamMode}
-                  onChange={(e) => setStreamMode(e.target.value as 'default' | 'remux' | 'transcode')}
+                  onChange={(e) => handleChangeStreamMode(e.target.value as 'default' | 'remux' | 'transcode')}
                   title="Stream compatibility mode"
                   className="bg-black/65 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur"
                 >
@@ -773,7 +975,7 @@ export function SyncedPlayer({
             {/* Dual-Layer Buffered + Played Progress Bar */}
             <div className="flex items-center gap-3 mb-2.5">
               <span className="text-[11px] font-mono text-slate-200 w-12 text-right">
-                {formatTimeSec(currentTime)}
+                {formatTimeSec(displayTime)}
               </span>
               <div className="relative flex-1 h-4 flex items-center">
                 <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
@@ -794,16 +996,22 @@ export function SyncedPlayer({
                 <input
                   type="range"
                   min={0}
-                  max={duration || 100}
-                  step={0.5}
-                  value={Math.min(currentTime, duration || 100)}
+                  max={sliderMax}
+                  step={1}
+                  value={Math.min(displayTime, sliderMax)}
                   disabled={!canControl}
-                  onChange={handleSeekBar}
+                  onChange={handleSeekBarChange}
+                  onPointerUp={(e) => {
+                    if (isServerSeekStream) commitSeek(Number(e.currentTarget.value));
+                  }}
+                  onKeyUp={(e) => {
+                    if (isServerSeekStream) commitSeek(Number(e.currentTarget.value));
+                  }}
                   className="absolute inset-0 w-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
                 />
               </div>
               <span className="text-[11px] font-mono text-slate-400 w-12">
-                {formatTimeSec(duration)}
+                {totalDuration > 0 ? formatTimeSec(totalDuration) : '--:--'}
               </span>
             </div>
 
@@ -842,6 +1050,16 @@ export function SyncedPlayer({
                   title="Forward 10s"
                 >
                   <FastForward className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(30)}
+                  disabled={!canControl}
+                  className="px-1.5 py-1 rounded-lg hover:bg-white/10 disabled:opacity-40 text-[11px] font-mono font-bold text-zinc-200 cursor-pointer"
+                  title="Forward 30s"
+                >
+                  +30s
                 </button>
 
                 {queueCount > 0 && canControl && (
@@ -963,7 +1181,7 @@ export function SyncedPlayer({
                     onChange={(e) =>
                       onCommand({
                         action: 'rate',
-                        positionSec: videoRef.current?.currentTime ?? playback.positionSec,
+                        positionSec: videoRef.current ? getRealCurrentTime() : playback.positionSec,
                         playbackRate: Number(e.target.value),
                       })
                     }
@@ -980,9 +1198,15 @@ export function SyncedPlayer({
                 <button
                   type="button"
                   onClick={() => {
-                    const v = videoRef.current;
-                    if (!v) return;
-                    v.currentTime = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+                    const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+                    if (isServerSeekStream) {
+                      const nextStart = Math.max(0, Math.floor(expected));
+                      setIsSeekingStream(true);
+                      setStreamStartOffset(nextStart);
+                      setCurrentTime(nextStart);
+                    } else if (videoRef.current) {
+                      videoRef.current.currentTime = expected;
+                    }
                   }}
                   className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
                   title="Force re-sync to room clock"

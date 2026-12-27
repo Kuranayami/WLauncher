@@ -135,6 +135,91 @@ export function assToVtt(assText: string): string {
   return cues.join('\n');
 }
 
+function parseVttTimestamp(ts: string): number {
+  const parts = ts.trim().split(':');
+  if (parts.length === 3) {
+    return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+  }
+  if (parts.length === 2) {
+    return Number(parts[0]) * 60 + Number(parts[1]);
+  }
+  return 0;
+}
+
+function formatVttTimestamp(sec: number): string {
+  const clamped = Math.max(0, sec);
+  const hh = Math.floor(clamped / 3600);
+  const mm = Math.floor((clamped % 3600) / 60);
+  const ss = Math.floor(clamped % 60);
+  const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+export function shiftVttTimestamps(vttText: string, offsetSec: number): string {
+  if (!Number.isFinite(offsetSec) || offsetSec <= 0) return vttText;
+  const blocks = vttText.replace(/\r\n/g, '\n').split(/\n\n+/);
+  const out: string[] = ['WEBVTT'];
+  const cueRe = /^((?:\d{2}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{2}:)?\d{2}:\d{2}\.\d{3})(.*)$/;
+
+  for (const block of blocks) {
+    const trimmed = block.trim();
+    if (!trimmed || trimmed.startsWith('WEBVTT')) continue;
+    const lines = trimmed.split('\n');
+    const timeIdx = lines.findIndex((l) => cueRe.test(l.trim()));
+    if (timeIdx === -1) continue;
+    const m = lines[timeIdx].trim().match(cueRe);
+    if (!m) continue;
+    const start = parseVttTimestamp(m[1]) - offsetSec;
+    const end = parseVttTimestamp(m[2]) - offsetSec;
+    if (end <= 0) continue;
+    const shiftedLine = `${formatVttTimestamp(Math.max(0, start))} --> ${formatVttTimestamp(end)}${m[3] || ''}`;
+    out.push([shiftedLine, ...lines.slice(timeIdx + 1)].join('\n'));
+  }
+
+  return `${out.join('\n\n')}\n`;
+}
+
+export function classifyAudioStream(
+  index: number,
+  language?: string,
+  title?: string,
+  isDefault?: boolean
+): AudioTrack {
+  const langRaw = (language || '').toLowerCase();
+  const titleRaw = (title || '').trim();
+  const combined = `${langRaw} ${titleRaw.toLowerCase()}`;
+
+  let kind: AudioTrack['kind'] = 'other';
+  let niceLang = langRaw ? langRaw.toUpperCase() : 'Audio';
+
+  if (/(jpn|jap|ja|japanese)/.test(combined)) {
+    kind = 'sub';
+    niceLang = 'Japanese (Sub)';
+  } else if (/(eng|en|english|dub)/.test(combined)) {
+    kind = 'dub';
+    niceLang = 'English (Dub)';
+  } else if (/(kor|ko|korean)/.test(combined)) {
+    niceLang = 'Korean';
+  } else if (/(chi|zho|zh|chinese)/.test(combined)) {
+    niceLang = 'Chinese';
+  } else if (/(spa|es|spanish)/.test(combined)) {
+    niceLang = 'Spanish';
+  }
+
+  const label =
+    titleRaw && !titleRaw.toLowerCase().includes(niceLang.toLowerCase())
+      ? `${niceLang} · ${titleRaw}`
+      : niceLang;
+
+  return {
+    index,
+    label,
+    language,
+    kind,
+    isDefault: Boolean(isDefault),
+  };
+}
+
 export class MediaManager {
   private files = new Map<string, RegisteredFile>();
   private subtitles = new Map<string, RegisteredSubtitle>();
@@ -150,128 +235,87 @@ export class MediaManager {
     this.ffprobePath = detectFfprobe();
   }
 
-  private probeEmbeddedAudioTracks(filePath: string): AudioTrack[] {
-    if (!this.ffprobePath || !this.ffmpegPath) return [];
+  private probeFileMetadata(
+    mediaId: string,
+    filePath: string
+  ): { durationSec?: number; audioTracks: AudioTrack[]; subtitles: SubtitleTrack[] } {
+    if (!this.ffprobePath || !this.ffmpegPath) {
+      return { audioTracks: [], subtitles: [] };
+    }
     const res = spawnSync(
       this.ffprobePath,
       [
         '-v',
         'error',
-        '-select_streams',
-        'a',
+        '-probesize',
+        '2M',
+        '-analyzeduration',
+        '1500000',
         '-show_entries',
-        'stream=index,codec_name,channels:stream_tags=language,title:stream_disposition=default',
+        'format=duration:stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default',
         '-of',
         'json',
         filePath,
       ],
       { encoding: 'utf-8', windowsHide: true, timeout: 6000 }
     );
-    if (res.status !== 0 || !res.stdout) return [];
+    if (res.status !== 0 || !res.stdout) return { audioTracks: [], subtitles: [] };
 
     try {
       const parsed = JSON.parse(res.stdout) as {
+        format?: { duration?: string };
         streams?: Array<{
           index: number;
+          codec_type?: string;
           codec_name?: string;
-          channels?: number;
           tags?: { language?: string; title?: string };
           disposition?: { default?: number };
         }>;
       };
-      const tracks: AudioTrack[] = [];
+      const rawDur = Number(parsed.format?.duration);
+      const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : undefined;
+      const audioTracks: AudioTrack[] = [];
+      const subtitles: SubtitleTrack[] = [];
+
       for (const stream of parsed.streams ?? []) {
-        const langRaw = (stream.tags?.language || '').toLowerCase();
-        const titleRaw = (stream.tags?.title || '').trim();
-        const combined = `${langRaw} ${titleRaw.toLowerCase()}`;
-
-        let kind: AudioTrack['kind'] = 'other';
-        let niceLang = langRaw ? langRaw.toUpperCase() : 'Audio';
-
-        if (/(jpn|jap|ja|japanese)/.test(combined)) {
-          kind = 'sub';
-          niceLang = 'Japanese (Sub)';
-        } else if (/(eng|en|english|dub)/.test(combined)) {
-          kind = 'dub';
-          niceLang = 'English (Dub)';
-        } else if (/(kor|ko|korean)/.test(combined)) {
-          niceLang = 'Korean';
-        } else if (/(chi|zho|zh|chinese)/.test(combined)) {
-          niceLang = 'Chinese';
-        } else if (/(spa|es|spanish)/.test(combined)) {
-          niceLang = 'Spanish';
+        if (stream.codec_type === 'audio') {
+          audioTracks.push(
+            classifyAudioStream(
+              stream.index,
+              stream.tags?.language,
+              stream.tags?.title,
+              stream.disposition?.default === 1
+            )
+          );
+        } else if (stream.codec_type === 'subtitle') {
+          const codec = (stream.codec_name || '').toLowerCase();
+          if (!TEXT_SUB_CODECS.has(codec)) continue;
+          const lang = stream.tags?.language?.toUpperCase();
+          const title = stream.tags?.title;
+          const label = [title || 'Embedded Sub', lang ? `(${lang})` : '', codec === 'ass' ? '[ASS]' : '']
+            .filter(Boolean)
+            .join(' ');
+          subtitles.push({
+            id: `emb-${mediaId}-${stream.index}`,
+            label,
+            language: stream.tags?.language,
+            format: codec === 'ass' || codec === 'ssa' ? 'ass' : codec === 'webvtt' ? 'vtt' : 'srt',
+            url: `/api/media/${mediaId}/embedded-sub/${stream.index}`,
+          });
         }
-
-        const label =
-          titleRaw && !titleRaw.toLowerCase().includes(niceLang.toLowerCase())
-            ? `${niceLang} · ${titleRaw}`
-            : niceLang;
-
-        tracks.push({
-          index: stream.index,
-          label,
-          language: stream.tags?.language,
-          kind,
-          isDefault: stream.disposition?.default === 1,
-        });
       }
-      return tracks;
+      return { durationSec, audioTracks, subtitles };
     } catch {
-      return [];
+      return { audioTracks: [], subtitles: [] };
     }
   }
 
-  private probeEmbeddedSubtitles(mediaId: string, filePath: string): SubtitleTrack[] {
-    if (!this.ffprobePath || !this.ffmpegPath) return [];
-    const res = spawnSync(
-      this.ffprobePath,
-      [
-        '-v',
-        'error',
-        '-select_streams',
-        's',
-        '-show_entries',
-        'stream=index,codec_name:stream_tags=language,title',
-        '-of',
-        'json',
-        filePath,
-      ],
-      { encoding: 'utf-8', windowsHide: true, timeout: 6000 }
-    );
-    if (res.status !== 0 || !res.stdout) return [];
-
-    try {
-      const parsed = JSON.parse(res.stdout) as {
-        streams?: Array<{
-          index: number;
-          codec_name?: string;
-          tags?: { language?: string; title?: string };
-        }>;
-      };
-      const tracks: SubtitleTrack[] = [];
-      for (const stream of parsed.streams ?? []) {
-        const codec = (stream.codec_name || '').toLowerCase();
-        if (!TEXT_SUB_CODECS.has(codec)) continue;
-        const lang = stream.tags?.language?.toUpperCase();
-        const title = stream.tags?.title;
-        const label = [title || 'Embedded Sub', lang ? `(${lang})` : '', codec === 'ass' ? '[ASS]' : '']
-          .filter(Boolean)
-          .join(' ');
-        tracks.push({
-          id: `emb-${mediaId}-${stream.index}`,
-          label,
-          language: stream.tags?.language,
-          format: codec === 'ass' || codec === 'ssa' ? 'ass' : codec === 'webvtt' ? 'vtt' : 'srt',
-          url: `/api/media/${mediaId}/embedded-sub/${stream.index}`,
-        });
-      }
-      return tracks;
-    } catch {
-      return [];
-    }
-  }
-
-  async serveEmbeddedSubtitle(reply: FastifyReply, mediaId: string, streamIndex: number): Promise<void> {
+  async serveEmbeddedSubtitle(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    mediaId: string,
+    streamIndex: number
+  ): Promise<void> {
     if (!Number.isInteger(streamIndex) || streamIndex < 0 || streamIndex > 64) {
       reply.code(400).send({ error: 'Invalid subtitle stream index' });
       return;
@@ -282,10 +326,12 @@ export class MediaManager {
       return;
     }
 
+    const query = req.query as { offset?: string };
+    const offsetSec = Math.max(0, Number(query.offset ?? 0) || 0);
     const cacheKey = `${mediaId}:${streamIndex}`;
     const cached = this.embeddedSubCache.get(cacheKey);
     if (cached) {
-      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(cached);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(shiftVttTimestamps(cached, offsetSec));
       return;
     }
 
@@ -304,7 +350,7 @@ export class MediaManager {
         if (oldestKey) this.embeddedSubCache.delete(oldestKey);
       }
       this.embeddedSubCache.set(cacheKey, stdout);
-      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(stdout);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(shiftVttTimestamps(stdout, offsetSec));
     } catch {
       reply.code(500).send({ error: 'Failed to extract embedded subtitle track' });
     }
@@ -403,10 +449,10 @@ export class MediaManager {
       // Ignore folder read failures
     }
 
-    // Also probe embedded MKV/MP4 subtitle & audio streams via ffprobe!
-    const embedded = this.probeEmbeddedSubtitles(id, resolved);
-    subtitles.push(...embedded);
-    const audioTracks = this.probeEmbeddedAudioTracks(resolved);
+    // Probe duration, embedded subtitles, and audio streams in ONE fast ffprobe call
+    const probed = this.probeFileMetadata(id, resolved);
+    subtitles.push(...probed.subtitles);
+    const audioTracks = probed.audioTracks;
 
     const needsRemux = ext === '.mkv' || ext === '.avi' || ext === '.ts';
     const streamUrl =
@@ -422,6 +468,7 @@ export class MediaManager {
       streamUrl,
       filePath: resolved,
       mimeType: needsRemux && this.ffmpegPath ? 'video/mp4' : mimeType,
+      durationSec: probed.durationSec,
       subtitles,
       audioTracks,
       addedBy,
@@ -474,13 +521,23 @@ export class MediaManager {
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
       const startSec = Math.max(0, Number(query.start ?? 0) || 0);
-      const args: string[] = [];
+      const args: string[] = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-probesize',
+        '2M',
+        '-analyzeduration',
+        '1500000',
+      ];
       if (startSec > 0) {
         args.push('-ss', String(startSec));
       }
-      args.push('-i', entry.filePath);
+      args.push('-i', entry.filePath, '-sn', '-dn', '-fflags', '+genpts+discardcorrupt', '-avoid_negative_ts', 'make_zero');
       if (audioIdx !== null && audioIdx >= 0 && audioIdx <= 64) {
         args.push('-map', '0:v:0', '-map', `0:${audioIdx}`);
+      } else {
+        args.push('-map', '0:v:0', '-map', '0:a:0?');
       }
 
       if (mode === 'remux') {
@@ -493,6 +550,10 @@ export class MediaManager {
           '192k',
           '-ac',
           '2',
+          '-muxdelay',
+          '0',
+          '-muxpreload',
+          '0',
           '-movflags',
           'frag_keyframe+empty_moov+default_base_moof',
           '-f',
@@ -506,7 +567,7 @@ export class MediaManager {
           '-c:v',
           'libx264',
           '-preset',
-          'veryfast',
+          'ultrafast',
           '-crf',
           '23',
           '-pix_fmt',
@@ -517,6 +578,10 @@ export class MediaManager {
           '128k',
           '-ac',
           '2',
+          '-muxdelay',
+          '0',
+          '-muxpreload',
+          '0',
           '-movflags',
           'frag_keyframe+empty_moov+default_base_moof',
           '-f',
@@ -552,6 +617,17 @@ export class MediaManager {
     const range = req.headers.range;
 
     reply.hijack();
+
+    if (req.method === 'HEAD') {
+      reply.raw.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': entry.mimeType,
+        'Access-Control-Allow-Origin': '*',
+      });
+      reply.raw.end();
+      return;
+    }
 
     if (range) {
       const match = range.match(/bytes=(\d*)-(\d*)/);
@@ -599,14 +675,15 @@ export class MediaManager {
       return;
     }
 
-    const query = req.query as { format?: string };
+    const query = req.query as { format?: string; offset?: string };
+    const offsetSec = Math.max(0, Number(query.offset ?? 0) || 0);
     const raw = fs.readFileSync(sub.filePath, 'utf-8');
 
     if (query.format === 'vtt') {
       let vtt = raw;
       if (sub.format === 'srt') vtt = srtToVtt(raw);
       else if (sub.format === 'ass') vtt = assToVtt(raw);
-      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(vtt);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(shiftVttTimestamps(vtt, offsetSec));
       return;
     }
 

@@ -123,7 +123,9 @@ async function main() {
   const catalogManager = new CatalogManager(DATA_DIR);
   const torrentManager = new TorrentManager(
     catalogManager.getConfigSummary().downloadDir,
-    mediaManager.ffmpegPath
+    mediaManager.ffmpegPath,
+    mediaManager.ffprobePath,
+    PORT
   );
   const providerManager = new ProviderManager(DATA_DIR);
 
@@ -255,7 +257,7 @@ async function main() {
 
   app.get('/api/media/:id/embedded-sub/:streamIndex', async (req, reply) => {
     const { id, streamIndex } = req.params as { id: string; streamIndex: string };
-    await mediaManager.serveEmbeddedSubtitle(reply, id, Number(streamIndex));
+    await mediaManager.serveEmbeddedSubtitle(req, reply, id, Number(streamIndex));
   });
 
   // --- Phase 2: Seanime-Style Catalog (AniList + TMDB) & Watchlist API ---
@@ -487,6 +489,11 @@ async function main() {
   app.get('/api/torrents/:infoHash/files/:fileIndex/stream', async (req, reply) => {
     const { infoHash, fileIndex } = req.params as { infoHash: string; fileIndex: string };
     await torrentManager.streamFile(req, reply, infoHash, Number(fileIndex));
+  });
+
+  app.get('/api/torrents/:infoHash/files/:fileIndex/meta', async (req) => {
+    const { infoHash, fileIndex } = req.params as { infoHash: string; fileIndex: string };
+    return await torrentManager.probeFileMeta(infoHash, Number(fileIndex), 6000);
   });
 
   app.get('/api/torrents/:infoHash/files/:fileIndex/subtitle', async (req, reply) => {

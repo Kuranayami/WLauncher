@@ -5,6 +5,7 @@ declare module 'webtorrent' {
     name: string;
     path: string;
     length: number;
+    offset?: number;
     downloaded: number;
     progress: number;
     select(priority?: number): void;
@@ -22,10 +23,13 @@ declare module 'webtorrent' {
     numPeers: number;
     downloaded: number;
     length: number;
+    pieceLength?: number;
     timeRemaining: number;
     ready: boolean;
     paused: boolean;
     files: TorrentFile[];
+    critical?(start: number, end: number): void;
+    select?(start: number, end: number, priority?: number): void;
     once(event: 'metadata', listener: () => void): this;
     once(event: 'error', listener: (err: string | Error) => void): this;
     destroy(opts?: { destroyStore?: boolean }, cb?: () => void): void;
