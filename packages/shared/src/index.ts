@@ -82,6 +82,14 @@ export interface TorrentProvider {
 
 export type TorrentAudioTag = 'dual' | 'dub' | 'sub' | 'other';
 
+export interface ParsedEpisodeMeta {
+  season?: number;
+  episode?: number;
+  episodeEnd?: number;
+  isBatch: boolean;
+  cleanShowName: string;
+}
+
 export interface TorrentSearchResult {
   id: string;
   providerId: string;
@@ -94,6 +102,9 @@ export interface TorrentSearchResult {
   publishedAt?: string;
   quality?: '4K' | '1080p' | '720p' | '480p' | 'Batch' | 'Other';
   audioTag?: TorrentAudioTag;
+  season?: number;
+  episode?: number;
+  episodeEnd?: number;
   category?: string;
   infoUrl?: string;
 }
@@ -414,4 +425,130 @@ export interface ServerToClientEvents {
   'webrtc:ice': (payload: { fromPeerId: string; candidate: RTCIceCandidateInit }) => void;
   'webrtc:peer-left': (payload: { peerId: string }) => void;
   'room:error': (message: string) => void;
+}
+
+// --- Season & Episode Title Parser (Anime & TV Torrents / Files) ---
+
+export function parseEpisodeMeta(rawTitle: string): ParsedEpisodeMeta {
+  const withoutExt = rawTitle.replace(/\.(mkv|mp4|webm|avi|mov|m4v|ts|ogv)$/i, '');
+  const normalized = withoutExt.replace(/[._]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  let season: number | undefined;
+  let episode: number | undefined;
+  let episodeEnd: number | undefined;
+  let isBatch = /\b(batch|complete|full\s*series)\b/i.test(normalized);
+
+  // 1. S01E01-E12 or S01E01-12 or S01E09
+  const sxeRange = normalized.match(/\bS(\d{1,2})\s*E(\d{1,4})\s*[-~]\s*E?(\d{1,4})\b/i);
+  const sxe = normalized.match(/\bS(\d{1,2})\s*E(\d{1,4})(?:v\d)?\b/i);
+  const xNotation = normalized.match(/\b(\d{1,2})x(\d{1,4})\b/i);
+
+  if (sxeRange) {
+    season = Number(sxeRange[1]);
+    episode = Number(sxeRange[2]);
+    episodeEnd = Number(sxeRange[3]);
+    isBatch = true;
+  } else if (sxe) {
+    season = Number(sxe[1]);
+    episode = Number(sxe[2]);
+  } else if (xNotation) {
+    season = Number(xNotation[1]);
+    episode = Number(xNotation[2]);
+  }
+
+  // 2. Standalone Season if not yet found (S02, Season 2, 2nd Season)
+  if (season === undefined) {
+    const sMatch =
+      normalized.match(/\bSeason\s*(\d{1,2})\b/i) ||
+      normalized.match(/\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b/i) ||
+      normalized.match(/\bS(\d{1,2})\b(?!\d)/i);
+    if (sMatch) {
+      season = Number(sMatch[1]);
+    }
+  }
+
+  // 3. Batch range without SxxExx: (01-12), [01~24], EP 01-12, S01-S03
+  if (episode === undefined) {
+    const epRange =
+      normalized.match(/\b(?:EP?|Episode)\s*(\d{1,4})\s*[-~]\s*(?:EP?)?(\d{1,4})\b/i) ||
+      normalized.match(/[\s([\-](\d{2,3})\s*[-~]\s*(\d{2,3})(?=[\s)\]]|$)/);
+    if (epRange) {
+      const a = Number(epRange[1]);
+      const b = Number(epRange[2]);
+      if (b > a && a <= 2000 && b <= 2000 && !(a >= 1950 && a <= 2099)) {
+        episode = a;
+        episodeEnd = b;
+        isBatch = true;
+      }
+    }
+  }
+
+  // 4. Standalone Episode: EP 09, Episode 9, - 09 (anime fansub format)
+  if (episode === undefined) {
+    const epExplicit = normalized.match(/\b(?:EP|Ep\.?|Episode)\s*(\d{1,4})(?:v\d)?\b/i);
+    if (epExplicit) {
+      episode = Number(epExplicit[1]);
+    } else {
+      // Fansub dash style: "[Group] Show Name - 09 [1080p]" or "Show Name - 12 (1080p)"
+      const dashEp = normalized.match(/\s-\s(\d{1,4})(?:v\d)?(?=\s*(?:\[|\(|$|\d{3,4}p|WEB|BD|HEVC|x264|x265|AAC|FLAC|END))/i);
+      if (dashEp) {
+        const n = Number(dashEp[1]);
+        if (!(n >= 1950 && n <= 2099) && n !== 480 && n !== 720 && n !== 1080 && n !== 2160) {
+          episode = n;
+        }
+      }
+    }
+  }
+
+  // Extract clean show name (strip leading [Group], SxxExx, year, resolution, codecs)
+  let cleanShowName = withoutExt
+    .replace(/^\[[^\]]+\]\s*/g, '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[._]/g, ' ');
+
+  // Cut at the earliest marker (S01E09, Season 2, 1080p, year 20xx, - 09, Episode 9)
+  const cutPatterns = [
+    /\bS\d{1,2}\s*E\d{1,4}\b/i,
+    /\bS\d{1,2}\b/i,
+    /\bSeason\s*\d{1,2}\b/i,
+    /\b\d{1,2}(?:st|nd|rd|th)\s+Season\b/i,
+    /\b(?:EP|Episode)\s*\d{1,4}\b/i,
+    /\s-\s\d{1,4}(?:v\d)?\b/i,
+    /\b(19|20)\d{2}\b/,
+    /\b(2160p|1080p|720p|480p|4k|uhd|web-?dl|webrip|bluray|bdrip|dual|multi|hevc|x264|x265|h264|h265|10bit|batch|complete)\b/i,
+  ];
+  let cutIdx = cleanShowName.length;
+  for (const re of cutPatterns) {
+    const m = cleanShowName.match(re);
+    if (m && m.index !== undefined && m.index > 1 && m.index < cutIdx) {
+      cutIdx = m.index;
+    }
+  }
+  cleanShowName = cleanShowName
+    .slice(0, cutIdx)
+    .replace(/[-–—:|]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanShowName) cleanShowName = normalized.slice(0, 48);
+
+  return { season, episode, episodeEnd, isBatch, cleanShowName };
+}
+
+export function formatSeasonEpisode(meta: Pick<ParsedEpisodeMeta, 'season' | 'episode' | 'episodeEnd' | 'isBatch'>): string | null {
+  const s = meta.season !== undefined ? `S${String(meta.season).padStart(2, '0')}` : null;
+  const e =
+    meta.episode !== undefined
+      ? meta.episodeEnd !== undefined
+        ? `EP ${String(meta.episode).padStart(2, '0')}-${String(meta.episodeEnd).padStart(2, '0')}`
+        : `EP ${String(meta.episode).padStart(2, '0')}`
+      : null;
+
+  if (s && e) return `${s} · ${e}`;
+  if (s && meta.isBatch) return `${s} Batch`;
+  if (s) return s;
+  if (e) return e;
+  if (meta.isBatch) return 'Batch';
+  return null;
 }

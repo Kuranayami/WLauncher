@@ -23,12 +23,14 @@ import {
   Upload,
   Users,
 } from 'lucide-react';
-import type {
-  MediaItem,
-  TorrentInfo,
-  TorrentProvider,
-  TorrentSearchResponse,
-  TorrentSearchResult,
+import {
+  formatSeasonEpisode,
+  parseEpisodeMeta,
+  type MediaItem,
+  type TorrentInfo,
+  type TorrentProvider,
+  type TorrentSearchResponse,
+  type TorrentSearchResult,
 } from '@wlauncher/shared';
 import { getApiBaseUrl } from '../lib/socket';
 
@@ -50,7 +52,10 @@ interface TorrentsPanelProps {
   serverUrl: string;
   isLocalHost: boolean;
   userName: string;
+  currentMediaId?: string | null;
   contextTitle?: string | null;
+  contextSeason?: number | null;
+  contextEpisode?: number | null;
   onClearContextTitle?: () => void;
   onPlayMediaInRoom: (media: MediaItem) => void;
   onAddMediaToQueue: (media: MediaItem) => void;
@@ -60,7 +65,10 @@ export function TorrentsPanel({
   serverUrl,
   isLocalHost,
   userName,
+  currentMediaId,
   contextTitle,
+  contextSeason,
+  contextEpisode,
   onClearContextTitle,
   onPlayMediaInRoom,
   onAddMediaToQueue,
@@ -98,6 +106,9 @@ export function TorrentsPanel({
   const [selectedProviderFilter, setSelectedProviderFilter] = useState<string>('all');
   const [qualityFilter, setQualityFilter] = useState<string>('All');
   const [audioFilter, setAudioFilter] = useState<'all' | 'sub' | 'dub' | 'dual'>('all');
+  const [seasonFilter, setSeasonFilter] = useState<string>('all');
+  const [episodeFilter, setEpisodeFilter] = useState<string>('');
+  const [activeTorrentSeasonMap, setActiveTorrentSeasonMap] = useState<Record<string, string>>({});
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<TorrentSearchResult[]>([]);
   const [providerErrors, setProviderErrors] = useState<TorrentSearchResponse['providerErrors']>([]);
@@ -186,26 +197,118 @@ export function TorrentsPanel({
     return () => window.clearInterval(interval);
   }, [serverUrl]);
 
-  // Auto-populate and search when user jumps here from Discover / Watchlist
+  // Auto-populate and search when user jumps here from Discover / Watchlist / Player
   useEffect(() => {
     if (contextTitle) {
       setSearchQuery(contextTitle);
+      setSeasonFilter(contextSeason ? String(contextSeason) : 'all');
+      setEpisodeFilter(contextEpisode ? String(contextEpisode) : '');
       setSubTab('browser');
-      void runSearch(contextTitle, selectedProviderFilter);
+      const seSuffix =
+        contextSeason && contextEpisode
+          ? ` S${String(contextSeason).padStart(2, '0')}E${String(contextEpisode).padStart(2, '0')}`
+          : contextSeason
+            ? ` S${String(contextSeason).padStart(2, '0')}`
+            : '';
+      void runSearch(`${contextTitle}${seSuffix}`.trim(), selectedProviderFilter);
     } else if (searchResults.length === 0) {
       void runSearch('', 'all');
     }
-  }, [contextTitle]);
+  }, [contextTitle, contextSeason, contextEpisode]);
+
+  // Parse season/episode metadata for every search result
+  const enrichedResults = useMemo(() => {
+    return searchResults.map((r) => {
+      const parsed = parseEpisodeMeta(r.title);
+      return {
+        ...r,
+        season: r.season ?? parsed.season,
+        episode: r.episode ?? parsed.episode,
+        episodeEnd: r.episodeEnd ?? parsed.episodeEnd,
+        isBatch: parsed.isBatch,
+        seBadge: formatSeasonEpisode({
+          season: r.season ?? parsed.season,
+          episode: r.episode ?? parsed.episode,
+          episodeEnd: r.episodeEnd ?? parsed.episodeEnd,
+          isBatch: parsed.isBatch,
+        }),
+      };
+    });
+  }, [searchResults]);
+
+  // Extract sorted unique seasons & episodes present in current search results
+  const availableSeasons = useMemo(() => {
+    const set = new Set<number>();
+    enrichedResults.forEach((r) => {
+      if (r.season !== undefined) set.add(r.season);
+    });
+    return Array.from(set).sort((a, b) => a - b);
+  }, [enrichedResults]);
+
+  const availableEpisodes = useMemo(() => {
+    const set = new Set<number>();
+    const targetSeason = seasonFilter !== 'all' ? Number(seasonFilter) : null;
+    enrichedResults.forEach((r) => {
+      if (targetSeason !== null && r.season !== undefined && r.season !== targetSeason) return;
+      if (r.episode !== undefined) {
+        if (r.episodeEnd !== undefined && r.episodeEnd - r.episode <= 30) {
+          for (let e = r.episode; e <= r.episodeEnd; e++) set.add(e);
+        } else {
+          set.add(r.episode);
+        }
+      }
+    });
+    return Array.from(set).sort((a, b) => a - b);
+  }, [enrichedResults, seasonFilter]);
 
   const filteredResults = useMemo(() => {
-    return searchResults.filter((r) => {
+    const targetSeason = seasonFilter !== 'all' ? Number(seasonFilter) : null;
+    const targetEp = episodeFilter.trim() && /^\d+$/.test(episodeFilter.trim()) ? Number(episodeFilter.trim()) : null;
+
+    return enrichedResults.filter((r) => {
       if (qualityFilter !== 'All' && r.quality !== qualityFilter) return false;
-      if (audioFilter === 'sub') return r.audioTag === 'sub' || r.audioTag === 'dual';
-      if (audioFilter === 'dub') return r.audioTag === 'dub' || r.audioTag === 'dual';
-      if (audioFilter === 'dual') return r.audioTag === 'dual';
+      if (audioFilter === 'sub' && !(r.audioTag === 'sub' || r.audioTag === 'dual')) return false;
+      if (audioFilter === 'dub' && !(r.audioTag === 'dub' || r.audioTag === 'dual')) return false;
+      if (audioFilter === 'dual' && r.audioTag !== 'dual') return false;
+      if (targetSeason !== null) {
+        if (r.season !== targetSeason) return false;
+      }
+      if (targetEp !== null) {
+        if (r.episode === undefined) return false;
+        if (r.episodeEnd !== undefined) {
+          if (targetEp < r.episode || targetEp > r.episodeEnd) return false;
+        } else if (r.episode !== targetEp) {
+          return false;
+        }
+      }
       return true;
     });
-  }, [searchResults, qualityFilter, audioFilter]);
+  }, [enrichedResults, qualityFilter, audioFilter, seasonFilter, episodeFilter]);
+
+  const handleSearchWithSeasonEp = (seasonVal = seasonFilter, epVal = episodeFilter) => {
+    const baseClean = searchQuery
+      .replace(/\bS\d{1,2}\s*E\d{1,4}\b/gi, '')
+      .replace(/\bS\d{1,2}\b/gi, '')
+      .replace(/\bSeason\s*\d{1,2}\b/gi, '')
+      .replace(/\b(?:EP|Episode)\s*\d{1,4}\b/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const sNum = seasonVal !== 'all' && /^\d+$/.test(seasonVal) ? Number(seasonVal) : null;
+    const eNum = epVal.trim() && /^\d+$/.test(epVal.trim()) ? Number(epVal.trim()) : null;
+
+    let tag = '';
+    if (sNum !== null && eNum !== null) {
+      tag = `S${String(sNum).padStart(2, '0')}E${String(eNum).padStart(2, '0')}`;
+    } else if (sNum !== null) {
+      tag = `S${String(sNum).padStart(2, '0')}`;
+    } else if (eNum !== null) {
+      tag = `E${String(eNum).padStart(2, '0')}`;
+    }
+    const nextQ = `${baseClean} ${tag}`.trim();
+    if (!nextQ) return;
+    setSearchQuery(nextQ);
+    void runSearch(nextQ, selectedProviderFilter);
+  };
 
   const selectedResults = useMemo(
     () => filteredResults.filter((r) => selectedResultIds[r.id]),
@@ -284,9 +387,16 @@ export function TorrentsPanel({
       await fetchTorrents();
 
       if (autoStream) {
-        const firstVideo = torrent.files.find((f) => f.isVideo);
-        if (firstVideo) {
-          await handleStreamFile(torrent.infoHash, firstVideo.index, 'play');
+        const videoFiles = torrent.files.filter((f) => f.isVideo);
+        if (videoFiles.length === 1) {
+          await handleStreamFile(torrent.infoHash, videoFiles[0].index, 'play');
+          return;
+        }
+        if (videoFiles.length > 1) {
+          flashStatus(
+            `Loaded ${videoFiles.length} episodes from "${torrent.name}" — pick any Season & Episode below!`
+          );
+          setSubTab('active');
           return;
         }
         flashStatus(`Added "${torrent.name}" — open Active Streamer once peers return the episode list.`);
@@ -533,6 +643,105 @@ export function TorrentsPanel({
               </button>
             </form>
 
+            {/* Season & Episode Picker Row */}
+            <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-white/5">
+              <span className="text-[11px] font-semibold text-zinc-400">Season &amp; Ep:</span>
+              <select
+                value={seasonFilter}
+                onChange={(e) => setSeasonFilter(e.target.value)}
+                className="wl-bg-input border rounded-lg px-2.5 py-1 text-[11px] text-zinc-100 outline-none cursor-pointer"
+                title="Filter or search by Season"
+              >
+                <option value="all" className="bg-[#111113]">All Seasons</option>
+                {Array.from(new Set([...availableSeasons, 1, 2, 3, 4, 5, 6]))
+                  .sort((a, b) => a - b)
+                  .map((s) => (
+                    <option key={s} value={String(s)} className="bg-[#111113]">
+                      Season {s} {availableSeasons.includes(s) ? '✓' : ''}
+                    </option>
+                  ))}
+              </select>
+
+              <div className="flex items-center wl-bg-input border rounded-lg overflow-hidden">
+                <span className="text-[10px] font-semibold text-zinc-400 pl-2 pr-1">EP</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={2000}
+                  value={episodeFilter}
+                  onChange={(e) => setEpisodeFilter(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleSearchWithSeasonEp();
+                    }
+                  }}
+                  placeholder="Any"
+                  className="w-14 bg-transparent py-1 pr-2 text-[11px] text-white outline-none font-mono"
+                />
+              </div>
+
+              {(seasonFilter !== 'all' || episodeFilter.trim() !== '') && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleSearchWithSeasonEp()}
+                    className="px-2.5 py-1 rounded-lg wl-btn-accent text-[11px] font-semibold cursor-pointer flex items-center gap-1"
+                    title="Query torrent sources directly for this Season & Episode"
+                  >
+                    <Search className="w-3 h-3" />
+                    Search{' '}
+                    {seasonFilter !== 'all' ? `S${String(Number(seasonFilter)).padStart(2, '0')}` : ''}
+                    {episodeFilter.trim() ? `E${String(Number(episodeFilter)).padStart(2, '0')}` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSeasonFilter('all');
+                      setEpisodeFilter('');
+                    }}
+                    className="px-2 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-zinc-300 cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                </>
+              )}
+
+              {/* Quick clickable episode pills extracted from current results */}
+              {availableEpisodes.length > 0 && (
+                <div className="flex items-center gap-1 flex-wrap ml-auto">
+                  <button
+                    type="button"
+                    onClick={() => setEpisodeFilter('')}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition cursor-pointer ${
+                      episodeFilter === ''
+                        ? 'wl-btn-accent border-transparent'
+                        : 'bg-white/5 border-white/10 text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    All ({availableEpisodes.length} eps)
+                  </button>
+                  {availableEpisodes.slice(0, 24).map((ep) => {
+                    const active = episodeFilter === String(ep);
+                    return (
+                      <button
+                        key={ep}
+                        type="button"
+                        onClick={() => setEpisodeFilter(active ? '' : String(ep))}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition cursor-pointer ${
+                          active
+                            ? 'wl-btn-accent border-transparent'
+                            : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/15 hover:text-white'
+                        }`}
+                      >
+                        EP {String(ep).padStart(2, '0')}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Quality + English Sub/Dub Filters + Multi-Select Batch Controls */}
             <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
               <div className="flex items-center gap-1.5 flex-wrap">
@@ -724,6 +933,11 @@ export function TorrentsPanel({
 
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 flex-wrap">
+                          {item.seBadge && (
+                            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-white text-[#09090b] shrink-0">
+                              {item.seBadge}
+                            </span>
+                          )}
                           <p className="text-xs font-semibold text-slate-100 break-words">{item.title}</p>
                           {item.quality && item.quality !== 'Other' && (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/10 text-zinc-200 border border-white/15">
@@ -854,8 +1068,35 @@ export function TorrentsPanel({
             <div className="space-y-4">
               {torrents.map((t) => {
                 const pct = Math.round((t.progress || 0) * 100);
-                const videoFiles = t.files.filter((f) => f.isVideo);
+                const videoFiles = t.files
+                  .filter((f) => f.isVideo)
+                  .map((f) => {
+                    const meta = parseEpisodeMeta(f.path || f.name);
+                    return {
+                      ...f,
+                      season: meta.season,
+                      episode: meta.episode,
+                      seBadge: formatSeasonEpisode(meta),
+                    };
+                  })
+                  .sort((a, b) => {
+                    const sa = a.season ?? 0;
+                    const sb = b.season ?? 0;
+                    if (sa !== sb) return sa - sb;
+                    const ea = a.episode ?? 99999;
+                    const eb = b.episode ?? 99999;
+                    if (ea !== eb) return ea - eb;
+                    return a.name.localeCompare(b.name, undefined, { numeric: true });
+                  });
                 const subFiles = t.files.filter((f) => f.isSubtitle);
+                const torrentSeasons = Array.from(
+                  new Set(videoFiles.map((f) => f.season).filter((s): s is number => s !== undefined))
+                ).sort((a, b) => a - b);
+                const selectedSeason = activeTorrentSeasonMap[t.infoHash] ?? 'all';
+                const visibleVideos =
+                  selectedSeason === 'all'
+                    ? videoFiles
+                    : videoFiles.filter((f) => String(f.season) === selectedSeason);
 
                 return (
                   <div
@@ -882,11 +1123,31 @@ export function TorrentsPanel({
                             <span>
                               {formatBytes(t.downloaded)} / {formatBytes(t.length)} ({pct}%)
                             </span>
+                            {videoFiles.length > 1 && (
+                              <span className="text-zinc-200 font-semibold">
+                                {videoFiles.length} episodes
+                              </span>
+                            )}
                           </div>
                         </div>
 
                         {isLocalHost && (
                           <div className="flex items-center gap-1.5 shrink-0">
+                            {visibleVideos.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  for (const vf of visibleVideos) {
+                                    await handleStreamFile(t.infoHash, vf.index, 'queue');
+                                  }
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                                title="Queue all episodes in this season"
+                              >
+                                <ListPlus className="w-3.5 h-3.5" />
+                                Queue All ({visibleVideos.length})
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => void handleRemoveTorrent(t.infoHash, false)}
@@ -912,30 +1173,113 @@ export function TorrentsPanel({
                           style={{ width: `${Math.max(2, pct)}%` }}
                         />
                       </div>
+
+                      {/* Season Tabs + Quick Episode Jump Strip for Multi-Episode / Season Packs */}
+                      {videoFiles.length > 1 && (
+                        <div className="space-y-2 pt-1">
+                          {torrentSeasons.length > 1 && (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setActiveTorrentSeasonMap((m) => ({ ...m, [t.infoHash]: 'all' }))
+                                }
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                                  selectedSeason === 'all'
+                                    ? 'wl-btn-accent border-transparent'
+                                    : 'bg-white/5 border-white/10 text-zinc-300 hover:text-white'
+                                }`}
+                              >
+                                All Seasons ({videoFiles.length})
+                              </button>
+                              {torrentSeasons.map((s) => (
+                                <button
+                                  key={s}
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveTorrentSeasonMap((m) => ({ ...m, [t.infoHash]: String(s) }))
+                                  }
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border cursor-pointer ${
+                                    selectedSeason === String(s)
+                                      ? 'wl-btn-accent border-transparent'
+                                      : 'bg-white/5 border-white/10 text-zinc-300 hover:text-white'
+                                  }`}
+                                >
+                                  Season {s}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {visibleVideos.map((f, idx) => {
+                              const mediaId = `torrent-${t.infoHash.slice(0, 10)}-${f.index}`;
+                              const isCurrent = currentMediaId === mediaId;
+                              const isBusy = busyFileKey === `${t.infoHash}:${f.index}`;
+                              const epLabel =
+                                f.episode !== undefined
+                                  ? `EP ${String(f.episode).padStart(2, '0')}`
+                                  : `#${idx + 1}`;
+                              return (
+                                <button
+                                  key={f.index}
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleStreamFile(t.infoHash, f.index, 'play')}
+                                  title={f.name}
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border transition cursor-pointer ${
+                                    isCurrent
+                                      ? 'wl-btn-accent border-transparent'
+                                      : 'bg-white/5 border-white/10 text-zinc-200 hover:bg-white/15'
+                                  }`}
+                                >
+                                  {isBusy ? '…' : epLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
-                    <div className="divide-y divide-white/5 max-h-72 overflow-y-auto bg-[#0d1019]">
+                    <div className="divide-y divide-white/5 max-h-80 overflow-y-auto bg-[#0d1019]">
                       {!t.ready ? (
                         <div className="p-4 flex items-center gap-2 text-xs text-slate-400">
                           <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
                           Fetching torrent metadata from peers...
                         </div>
-                      ) : videoFiles.length === 0 ? (
+                      ) : visibleVideos.length === 0 ? (
                         <div className="p-4 text-xs text-slate-500">No playable video files found in this torrent.</div>
                       ) : (
-                        videoFiles.map((f) => {
+                        visibleVideos.map((f) => {
                           const filePct = Math.round((f.progress || 0) * 100);
                           const isBusy = busyFileKey === `${t.infoHash}:${f.index}`;
+                          const mediaId = `torrent-${t.infoHash.slice(0, 10)}-${f.index}`;
+                          const isCurrent = currentMediaId === mediaId;
                           return (
                             <div
                               key={f.index}
-                              className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03]"
+                              className={`px-4 py-2.5 flex items-center justify-between gap-3 transition ${
+                                isCurrent ? 'bg-white/[0.08]' : 'hover:bg-white/[0.03]'
+                              }`}
                             >
                               <div className="flex items-center gap-2.5 min-w-0">
-                                <Film className="w-4 h-4 text-violet-400 shrink-0" />
+                                <Film className="w-4 h-4 text-zinc-400 shrink-0" />
                                 <div className="min-w-0">
-                                  <p className="text-xs font-medium text-slate-100 truncate">{f.name}</p>
-                                  <p className="text-[10px] text-slate-400">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    {f.seBadge && (
+                                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-white text-[#09090b] shrink-0">
+                                        {f.seBadge}
+                                      </span>
+                                    )}
+                                    {isCurrent && (
+                                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 shrink-0">
+                                        Playing
+                                      </span>
+                                    )}
+                                    <p className="text-xs font-medium text-slate-100 truncate">{f.name}</p>
+                                  </div>
+                                  <p className="text-[10px] text-slate-400 mt-0.5">
                                     {formatBytes(f.length)} · {filePct}% cached
                                   </p>
                                 </div>
@@ -946,10 +1290,10 @@ export function TorrentsPanel({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => void handleStreamFile(t.infoHash, f.index, 'play')}
-                                  className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                                  className="px-3 py-1.5 rounded-lg wl-btn-accent disabled:opacity-50 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
                                 >
                                   <Play className="w-3 h-3 fill-current" />
-                                  Stream to Room
+                                  {isCurrent ? 'Restart' : 'Watch'}
                                 </button>
                                 <button
                                   type="button"

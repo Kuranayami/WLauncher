@@ -115,6 +115,8 @@ export default function App() {
   const [seekTrigger, setSeekTrigger] = useState<{ seq: number; sec: number } | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
   const [torrentContextTitle, setTorrentContextTitle] = useState<string | null>(null);
+  const [torrentContextSeason, setTorrentContextSeason] = useState<number | null>(null);
+  const [torrentContextEpisode, setTorrentContextEpisode] = useState<number | null>(null);
 
   // Auto-rejoin state so refreshing the browser goes straight back into the video & room
   const autoRejoinRoomId = initialRoomFromUrl || initialSavedSession?.roomId;
@@ -588,6 +590,8 @@ export default function App() {
               onRefreshWatchlist={refreshWatchlist}
               onOpenTorrentsWithTitle={(title) => {
                 setTorrentContextTitle(title);
+                setTorrentContextSeason(null);
+                setTorrentContextEpisode(null);
                 setActiveNav('torrents');
               }}
               onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
@@ -599,8 +603,15 @@ export default function App() {
               serverUrl={serverUrl}
               isLocalHost={isLocalHost}
               userName={profile.name || 'Host'}
+              currentMediaId={room.currentMedia?.id ?? null}
               contextTitle={torrentContextTitle}
-              onClearContextTitle={() => setTorrentContextTitle(null)}
+              contextSeason={torrentContextSeason}
+              contextEpisode={torrentContextEpisode}
+              onClearContextTitle={() => {
+                setTorrentContextTitle(null);
+                setTorrentContextSeason(null);
+                setTorrentContextEpisode(null);
+              }}
               onPlayMediaInRoom={(media) => {
                 setMedia(media);
                 setActiveNav('watch');
@@ -619,6 +630,8 @@ export default function App() {
               onRefresh={refreshWatchlist}
               onOpenTorrentsWithTitle={(title) => {
                 setTorrentContextTitle(title);
+                setTorrentContextSeason(null);
+                setTorrentContextEpisode(null);
                 setActiveNav('torrents');
               }}
               onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
@@ -645,6 +658,14 @@ export default function App() {
                     onCommand={sendPlaybackCommand}
                     onBufferingChange={setBuffering}
                     onOpenMediaPicker={() => setMediaPickerOpen(true)}
+                    onSwitchMedia={(nextMedia) => setMedia(nextMedia)}
+                    onBrowseEpisode={(showTitle, season, episode) => {
+                      setTorrentContextTitle(showTitle);
+                      setTorrentContextSeason(season ?? null);
+                      setTorrentContextEpisode(episode ?? null);
+                      setActiveNav('torrents');
+                    }}
+                    userName={profile.name || 'Host'}
                     onNextInQueue={playNextInQueue}
                     onAddSubtitle={addSubtitle}
                     onSendReaction={sendReaction}

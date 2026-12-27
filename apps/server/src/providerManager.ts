@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  TorrentAudioTag,
-  TorrentProvider,
-  TorrentProviderType,
-  TorrentSearchResponse,
-  TorrentSearchResult,
+import {
+  parseEpisodeMeta,
+  type TorrentAudioTag,
+  type TorrentProvider,
+  type TorrentProviderType,
+  type TorrentSearchResponse,
+  type TorrentSearchResult,
 } from '@wlauncher/shared';
 
 interface StoredProvider {
@@ -159,6 +160,8 @@ function parseRssOrTorznabXml(
           ? Number(attrs['leechers'])
           : undefined;
 
+    const epMeta = parseEpisodeMeta(title);
+
     items.push({
       id: `${provider.id}:${crypto.createHash('sha1').update(magnetOrUrl).digest('hex').slice(0, 12)}`,
       providerId: provider.id,
@@ -171,6 +174,9 @@ function parseRssOrTorznabXml(
       publishedAt: pubDate,
       quality: detectQuality(title),
       audioTag: detectAudioTag(title),
+      season: epMeta.season,
+      episode: epMeta.episode,
+      episodeEnd: epMeta.episodeEnd,
       category,
       infoUrl: comments || (link && !link.startsWith('magnet:') ? link : undefined),
     });

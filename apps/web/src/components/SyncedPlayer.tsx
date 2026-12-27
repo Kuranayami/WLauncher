@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Captions,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FastForward,
   Film,
   HardDriveDownload,
   Languages,
+  ListVideo,
   Loader2,
   Maximize,
   Minimize,
@@ -14,24 +17,29 @@ import {
   Plus,
   Rewind,
   RotateCcw,
+  Search,
   SkipForward,
   Sparkles,
   Upload,
   Users,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   calculateDriftCorrection,
   computeExpectedPositionSec,
+  formatSeasonEpisode,
   formatTimeSec,
+  parseEpisodeMeta,
   type AudioTrack,
   type MediaItem,
   type PlaybackCommand,
   type PlaybackState,
   type RoomMember,
   type SubtitleTrack,
+  type TorrentInfo,
 } from '@wlauncher/shared';
 import type { FloatingReaction } from '../hooks/useRoom';
 import { getApiBaseUrl, resolveMediaUrl } from '../lib/socket';
@@ -54,6 +62,9 @@ interface SyncedPlayerProps {
   onCommand: (cmd: Omit<PlaybackCommand, 'roomId'>) => void;
   onBufferingChange: (isBuffering: boolean, bufferProgress?: number, readyToPlay?: boolean) => void;
   onOpenMediaPicker: () => void;
+  onSwitchMedia?: (media: MediaItem) => void;
+  onBrowseEpisode?: (showTitle: string, season?: number, episode?: number) => void;
+  userName?: string;
   onNextInQueue: () => void;
   onAddSubtitle: (sub: SubtitleTrack) => void;
   onSendReaction: (emoji: string) => void;
@@ -76,6 +87,9 @@ export function SyncedPlayer({
   onCommand,
   onBufferingChange,
   onOpenMediaPicker,
+  onSwitchMedia,
+  onBrowseEpisode,
+  userName = 'Host',
   onNextInQueue,
   onAddSubtitle,
   onSendReaction,
@@ -107,6 +121,127 @@ export function SyncedPlayer({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const hideTimerRef = useRef<number | null>(null);
+
+  // In-player Season & Episode Switcher state
+  const [epDrawerOpen, setEpDrawerOpen] = useState(false);
+  const [activeTorrentForMedia, setActiveTorrentForMedia] = useState<TorrentInfo | null>(null);
+  const [drawerSeasonTab, setDrawerSeasonTab] = useState<string>('all');
+  const [pickerShow, setPickerShow] = useState('');
+  const [pickerSeason, setPickerSeason] = useState<number>(1);
+  const [pickerEpisode, setPickerEpisode] = useState<number>(1);
+  const [switchingEpKey, setSwitchingEpKey] = useState<string | null>(null);
+
+  const currentEpMeta = useMemo(() => (media ? parseEpisodeMeta(media.title) : null), [media?.title]);
+  const currentSeBadge = useMemo(
+    () => (currentEpMeta ? formatSeasonEpisode(currentEpMeta) : null),
+    [currentEpMeta]
+  );
+
+  // Sync episode picker defaults whenever media changes
+  useEffect(() => {
+    setEpDrawerOpen(false);
+    setDrawerSeasonTab('all');
+    if (currentEpMeta) {
+      setPickerShow(currentEpMeta.cleanShowName);
+      setPickerSeason(currentEpMeta.season ?? 1);
+      setPickerEpisode(currentEpMeta.episode ?? 1);
+    }
+  }, [media?.id, currentEpMeta?.cleanShowName, currentEpMeta?.season, currentEpMeta?.episode]);
+
+  // Load sibling episodes from the active torrent when episode drawer opens or torrent media loads
+  useEffect(() => {
+    if (!media || media.sourceType !== 'torrent') {
+      setActiveTorrentForMedia(null);
+      return;
+    }
+    const m = media.streamUrl.match(/\/api\/torrents\/([^/]+)\/files\/(\d+)\/stream/);
+    if (!m) return;
+    const [, infoHash] = m;
+    let cancelled = false;
+    const base = getApiBaseUrl(serverUrl);
+    fetch(`${base}/api/torrents`)
+      .then((r) => (r.ok ? r.json() : []))
+      .then((list: TorrentInfo[]) => {
+        if (cancelled) return;
+        const found = list.find((t) => t.infoHash.toLowerCase() === infoHash.toLowerCase()) || null;
+        setActiveTorrentForMedia(found);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [media?.id, media?.sourceType, media?.streamUrl, epDrawerOpen, serverUrl]);
+
+  const siblingEpisodes = useMemo(() => {
+    if (!activeTorrentForMedia) return [];
+    return activeTorrentForMedia.files
+      .filter((f) => f.isVideo)
+      .map((f) => {
+        const meta = parseEpisodeMeta(f.path || f.name);
+        return {
+          ...f,
+          season: meta.season,
+          episode: meta.episode,
+          seBadge: formatSeasonEpisode(meta),
+        };
+      })
+      .sort((a, b) => {
+        const sa = a.season ?? 0;
+        const sb = b.season ?? 0;
+        if (sa !== sb) return sa - sb;
+        const ea = a.episode ?? 99999;
+        const eb = b.episode ?? 99999;
+        if (ea !== eb) return ea - eb;
+        return a.name.localeCompare(b.name, undefined, { numeric: true });
+      });
+  }, [activeTorrentForMedia]);
+
+  const siblingSeasons = useMemo(() => {
+    return Array.from(
+      new Set(siblingEpisodes.map((e) => e.season).filter((s): s is number => s !== undefined))
+    ).sort((a, b) => a - b);
+  }, [siblingEpisodes]);
+
+  const handlePlaySiblingFile = async (infoHash: string, fileIndex: number) => {
+    if (!onSwitchMedia) return;
+    const key = `${infoHash}:${fileIndex}`;
+    setSwitchingEpKey(key);
+    try {
+      const base = getApiBaseUrl(serverUrl);
+      const res = await fetch(`${base}/api/torrents/${infoHash}/media`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIndex, addedBy: userName }),
+      });
+      if (!res.ok) return;
+      const nextMedia: MediaItem = await res.json();
+      onSwitchMedia(nextMedia);
+      setEpDrawerOpen(false);
+    } finally {
+      setSwitchingEpKey(null);
+    }
+  };
+
+  const handleJumpSeasonEpisode = (targetSeason: number, targetEpisode: number) => {
+    const safeSeason = Math.max(1, targetSeason);
+    const safeEp = Math.max(1, targetEpisode);
+    // First check if this exact episode is already in the active batch torrent!
+    if (activeTorrentForMedia && siblingEpisodes.length > 1) {
+      const match = siblingEpisodes.find(
+        (f) => f.episode === safeEp && (f.season === undefined || f.season === safeSeason)
+      );
+      if (match) {
+        void handlePlaySiblingFile(activeTorrentForMedia.infoHash, match.index);
+        return;
+      }
+    }
+    // Otherwise open Torrent Browser pre-filled & searching that exact Show + Season + Episode!
+    if (onBrowseEpisode) {
+      const title = pickerShow.trim() || currentEpMeta?.cleanShowName || media?.title || '';
+      onBrowseEpisode(title, safeSeason, safeEp);
+      setEpDrawerOpen(false);
+    }
+  };
 
   // Fast Smart Buffer is default (1-3s start, zero double-download!).
   // Optional 100% RAM Cache can be toggled on without competing with <video> bandwidth.
@@ -770,6 +905,16 @@ export function SyncedPlayer({
           >
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
+                {currentSeBadge && (
+                  <button
+                    type="button"
+                    onClick={() => setEpDrawerOpen((v) => !v)}
+                    title="Switch Season or Episode"
+                    className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-white text-[#09090b] shrink-0 cursor-pointer hover:opacity-90"
+                  >
+                    {currentSeBadge}
+                  </button>
+                )}
                 <h2 className="text-sm font-bold text-white truncate max-w-md drop-shadow">{media.title}</h2>
                 <span
                   className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border shrink-0 backdrop-blur ${
@@ -863,6 +1008,22 @@ export function SyncedPlayer({
                 </select>
               )}
 
+              {canControl && (onBrowseEpisode || siblingEpisodes.length > 1) && (
+                <button
+                  type="button"
+                  onClick={() => setEpDrawerOpen((v) => !v)}
+                  className={`px-2.5 py-1 rounded-lg border text-xs font-medium flex items-center gap-1.5 backdrop-blur cursor-pointer transition ${
+                    epDrawerOpen
+                      ? 'wl-btn-accent border-transparent'
+                      : 'bg-white/12 hover:bg-white/20 border-white/10 text-white'
+                  }`}
+                  title="Pick or Switch Season & Episode"
+                >
+                  <ListVideo className="w-3.5 h-3.5" />
+                  <span>Episodes</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onOpenMediaPicker}
@@ -873,6 +1034,185 @@ export function SyncedPlayer({
               </button>
             </div>
           </div>
+
+          {/* In-Player Season & Episode Switcher Panel */}
+          {epDrawerOpen && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute top-14 right-4 z-20 w-[min(92vw,390px)] max-h-[75%] overflow-y-auto rounded-2xl bg-[#111113]/95 border border-white/15 shadow-2xl backdrop-blur-xl p-4 space-y-3.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <ListVideo className="w-3.5 h-3.5 text-zinc-300" />
+                    Season &amp; Episode Switcher
+                  </h3>
+                  <p className="text-[11px] text-zinc-400 truncate">
+                    {currentEpMeta?.cleanShowName || media.title}
+                    {currentSeBadge ? ` · ${currentSeBadge}` : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEpDrawerOpen(false)}
+                  className="p-1 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Quick Prev / Next Episode Buttons */}
+              {currentEpMeta?.episode !== undefined && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={currentEpMeta.episode <= 1}
+                    onClick={() =>
+                      handleJumpSeasonEpisode(currentEpMeta.season ?? 1, currentEpMeta.episode! - 1)
+                    }
+                    className="px-3 py-2 rounded-xl bg-white/8 hover:bg-white/15 disabled:opacity-35 border border-white/10 text-xs font-semibold text-white flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    Prev (EP {String(Math.max(1, currentEpMeta.episode - 1)).padStart(2, '0')})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleJumpSeasonEpisode(currentEpMeta.season ?? 1, currentEpMeta.episode! + 1)
+                    }
+                    className="px-3 py-2 rounded-xl wl-btn-accent text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    Next (EP {String(currentEpMeta.episode + 1).padStart(2, '0')})
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Batch / Season Pack Episodes inside Active Torrent */}
+              {activeTorrentForMedia && siblingEpisodes.length > 1 && (
+                <div className="space-y-2 pt-2 border-t border-white/10">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-zinc-300">
+                      Episodes in This Torrent ({siblingEpisodes.length})
+                    </span>
+                  </div>
+
+                  {siblingSeasons.length > 1 && (
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setDrawerSeasonTab('all')}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer ${
+                          drawerSeasonTab === 'all'
+                            ? 'wl-btn-accent border-transparent'
+                            : 'bg-white/5 border-white/10 text-zinc-300'
+                        }`}
+                      >
+                        All
+                      </button>
+                      {siblingSeasons.map((s) => (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => setDrawerSeasonTab(String(s))}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border cursor-pointer ${
+                            drawerSeasonTab === String(s)
+                              ? 'wl-btn-accent border-transparent'
+                              : 'bg-white/5 border-white/10 text-zinc-300'
+                          }`}
+                        >
+                          S{String(s).padStart(2, '0')}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-4 gap-1.5 max-h-44 overflow-y-auto pr-1">
+                    {siblingEpisodes
+                      .filter((f) => drawerSeasonTab === 'all' || String(f.season) === drawerSeasonTab)
+                      .map((f, idx) => {
+                        const targetId = `torrent-${activeTorrentForMedia.infoHash.slice(0, 10)}-${f.index}`;
+                        const isCur = media.id === targetId;
+                        const isBusy = switchingEpKey === `${activeTorrentForMedia.infoHash}:${f.index}`;
+                        const label =
+                          f.episode !== undefined
+                            ? `EP ${String(f.episode).padStart(2, '0')}`
+                            : `#${idx + 1}`;
+                        return (
+                          <button
+                            key={f.index}
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handlePlaySiblingFile(activeTorrentForMedia.infoHash, f.index)}
+                            title={f.name}
+                            className={`px-2 py-1.5 rounded-lg text-[11px] font-mono font-bold border transition cursor-pointer ${
+                              isCur
+                                ? 'wl-btn-accent border-transparent'
+                                : 'bg-white/5 border-white/10 text-zinc-200 hover:bg-white/15'
+                            }`}
+                          >
+                            {isBusy ? '…' : label}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
+              {/* Pick Any Season & Episode in Torrent Browser */}
+              {onBrowseEpisode && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleJumpSeasonEpisode(pickerSeason, pickerEpisode);
+                  }}
+                  className="space-y-2.5 pt-2 border-t border-white/10"
+                >
+                  <span className="text-[11px] font-semibold text-zinc-300 block">
+                    Pick Any Season &amp; Episode
+                  </span>
+                  <input
+                    type="text"
+                    value={pickerShow}
+                    onChange={(e) => setPickerShow(e.target.value)}
+                    placeholder="Anime or TV show name..."
+                    className="w-full bg-[#09090b] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/40"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="flex items-center justify-between gap-1.5 bg-[#09090b] border border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-300">
+                      <span>Season</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={pickerSeason}
+                        onChange={(e) => setPickerSeason(Math.max(1, Number(e.target.value) || 1))}
+                        className="w-12 bg-transparent text-right font-mono text-white outline-none"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-1.5 bg-[#09090b] border border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-300">
+                      <span>Episode</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={2000}
+                        value={pickerEpisode}
+                        onChange={(e) => setPickerEpisode(Math.max(1, Number(e.target.value) || 1))}
+                        className="w-14 bg-transparent text-right font-mono text-white outline-none"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full py-2 rounded-xl wl-btn-accent text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    Find S{String(pickerSeason).padStart(2, '0')}E{String(pickerEpisode).padStart(2, '0')} in Torrents
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
 
           {/* Zero-Lag Preload Progress Overlay (before hitting Play so there's zero lag!) */}
           {showPreloadCard && (
