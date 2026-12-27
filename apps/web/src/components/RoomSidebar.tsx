@@ -10,21 +10,27 @@ import {
   Lock,
   LogOut,
   MicOff,
+  Pencil,
   Plus,
   Trash2,
   Tv,
   Video,
 } from 'lucide-react';
 import type { RoomState, RoomSummary } from '@wlauncher/shared';
+import type { UserProfile } from '../hooks/useRoom';
 
 interface RoomSidebarProps {
   rooms: RoomSummary[];
   currentRoom: RoomState;
   selfId: string | null;
+  profile: UserProfile;
   speakingPeers: Record<string, boolean>;
   canControl: boolean;
+  canManageRooms: boolean;
   onSwitchRoom: (roomId: string) => void;
-  onCreateRoom: (name: string) => Promise<void>;
+  onCreateRoom: (name: string, passcode?: string) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteRoom: (roomId: string) => Promise<{ ok: boolean; error?: string }>;
+  onOpenEditProfile: () => void;
   onOpenShare: () => void;
   onOpenMediaPicker: () => void;
   onRemoveQueueItem: (mediaId: string) => void;
@@ -36,10 +42,14 @@ export function RoomSidebar({
   rooms,
   currentRoom,
   selfId,
+  profile,
   speakingPeers,
   canControl,
+  canManageRooms,
   onSwitchRoom,
   onCreateRoom,
+  onDeleteRoom,
+  onOpenEditProfile,
   onOpenShare,
   onOpenMediaPicker,
   onRemoveQueueItem,
@@ -48,12 +58,21 @@ export function RoomSidebar({
 }: RoomSidebarProps) {
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
+  const [newPasscode, setNewPasscode] = useState('');
+  const [roomErr, setRoomErr] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    await onCreateRoom(newName.trim());
+    setRoomErr(null);
+    const res = await onCreateRoom(newName.trim(), newPasscode.trim() || undefined);
+    if (!res.ok) {
+      setRoomErr(res.error || 'Could not create room.');
+      return;
+    }
     setNewName('');
+    setNewPasscode('');
     setCreating(false);
   };
 
@@ -84,61 +103,87 @@ export function RoomSidebar({
       <div className="flex-1 overflow-y-auto p-3 space-y-5">
         {/* Rooms / Channels */}
         <div>
-          <div className="flex items-center justify-between px-1 mb-1.5">
+          <div className="flex items-center justify-between px-1 mb-2">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               Watch Channels
             </span>
             <button
               type="button"
-              onClick={() => setCreating((v) => !v)}
-              className="text-slate-400 hover:text-white cursor-pointer"
+              onClick={() => {
+                setCreating((v) => !v);
+                setRoomErr(null);
+              }}
+              className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-white flex items-center gap-1 cursor-pointer"
               title="Create watch room"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-3 h-3" />
+              New
             </button>
           </div>
 
           {creating && (
-            <form onSubmit={handleCreate} className="mb-2 flex gap-1.5">
+            <form onSubmit={handleCreate} className="mb-2.5 p-2.5 rounded-xl wl-bg-input border space-y-2">
               <input
                 type="text"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="Room name..."
-                className="flex-1 bg-[#0b0d14] border border-violet-500/40 rounded-lg px-2 py-1 text-xs text-white outline-none"
+                placeholder="Room name (e.g. Movie Night)..."
+                maxLength={40}
+                className="w-full wl-bg-elevated border rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/30"
                 autoFocus
               />
-              <button
-                type="submit"
-                className="px-2 py-1 rounded-lg bg-violet-600 text-[11px] font-semibold text-white cursor-pointer"
-              >
-                Add
-              </button>
+              <input
+                type="password"
+                value={newPasscode}
+                onChange={(e) => setNewPasscode(e.target.value)}
+                placeholder="Passcode (optional)"
+                className="w-full wl-bg-elevated border rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/30"
+              />
+              {roomErr && <p className="text-[10px] text-rose-300">{roomErr}</p>}
+              <div className="flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCreating(false)}
+                  className="px-2 py-1 rounded-lg text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-2.5 py-1 rounded-lg wl-btn-accent text-[11px] font-bold cursor-pointer"
+                >
+                  Create
+                </button>
+              </div>
             </form>
           )}
 
           <div className="space-y-1">
             {rooms.map((r) => {
               const active = r.id === currentRoom.id;
+              const confirming = confirmDeleteId === r.id;
               return (
-                <button
+                <div
                   key={r.id}
-                  type="button"
-                  onClick={() => {
-                    if (!active) onSwitchRoom(r.id);
-                  }}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-xs transition cursor-pointer border ${
+                  className={`w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded-xl text-xs transition border group ${
                     active
                       ? 'wl-pill-active font-semibold'
                       : 'border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200'
                   }`}
                 >
-                  <div className="flex items-center gap-1.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!active) onSwitchRoom(r.id);
+                    }}
+                    className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                  >
                     <Hash className="w-3.5 h-3.5 shrink-0 opacity-75" />
                     <span className="truncate">{r.name}</span>
                     {r.hasPasscode && <Lock className="w-3 h-3 text-amber-400 shrink-0" />}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[10px] shrink-0">
+                  </button>
+
+                  <div className="flex items-center gap-1 text-[10px] shrink-0">
                     {r.inCallCount > 0 && (
                       <span className="text-emerald-400 flex items-center gap-0.5">
                         <Video className="w-3 h-3" />
@@ -146,8 +191,33 @@ export function RoomSidebar({
                       </span>
                     )}
                     <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300">{r.memberCount}</span>
+
+                    {canManageRooms && rooms.length > 1 && (
+                      confirming ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await onDeleteRoom(r.id);
+                            setConfirmDeleteId(null);
+                            if (!res.ok) setRoomErr(res.error || 'Could not delete room.');
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                        >
+                          Del?
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(r.id)}
+                          className="p-1 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 cursor-pointer"
+                          title={`Delete #${r.name}`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )
+                    )}
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
@@ -274,8 +344,29 @@ export function RoomSidebar({
         </div>
       </div>
 
-      {/* Footer Actions */}
+      {/* Footer Actions + Editable Profile Bar */}
       <div className="p-3 border-t border-white/[0.08] space-y-2 wl-bg-input">
+        <button
+          type="button"
+          onClick={onOpenEditProfile}
+          className="w-full px-2.5 py-2 rounded-xl wl-bg-elevated border hover:border-white/25 flex items-center justify-between gap-2 transition cursor-pointer"
+          title="Edit your display name & avatar"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <div
+              className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0"
+              style={{ backgroundColor: profile.avatarColor }}
+            >
+              {(profile.name[0] || '?').toUpperCase()}
+            </div>
+            <div className="min-w-0 text-left">
+              <p className="text-xs font-bold text-white truncate">{profile.name || 'Guest'}</p>
+              <p className="text-[10px] text-slate-400">Edit username</p>
+            </div>
+          </div>
+          <Pencil className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        </button>
+
         <button
           type="button"
           onClick={onOpenMediaPicker}

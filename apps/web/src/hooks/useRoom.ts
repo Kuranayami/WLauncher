@@ -70,6 +70,12 @@ export function useRoom(serverUrl: string) {
 
     sock.on('rooms:updated', (list) => setRooms(list));
 
+    sock.on('room:deleted', ({ roomId }) => {
+      setRoom((prev) => (prev && prev.id === roomId ? null : prev));
+      setErrorBanner('The room was deleted by the host.');
+      setTimeout(() => setErrorBanner(null), 4500);
+    });
+
     sock.on('room:state', (nextRoom, serverTimeMs) => {
       setRoom(nextRoom);
       setClockOffsetMs(serverTimeMs - Date.now());
@@ -129,6 +135,28 @@ export function useRoom(serverUrl: string) {
         const sock = socketRef.current;
         if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
         sock.emit('room:create', { name, description, passcode }, (res) => resolve(res));
+      });
+    },
+    []
+  );
+
+  const deleteRoom = useCallback(
+    (roomId: string): Promise<{ ok: boolean; error?: string }> => {
+      return new Promise((resolve) => {
+        const sock = socketRef.current;
+        if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
+        sock.emit('room:delete', roomId, (res) => resolve(res));
+      });
+    },
+    []
+  );
+
+  const updateProfile = useCallback(
+    (profile: UserProfile): Promise<{ ok: boolean; error?: string; name?: string; avatarColor?: string }> => {
+      return new Promise((resolve) => {
+        const sock = socketRef.current;
+        if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
+        sock.emit('profile:update', { name: profile.name, avatarColor: profile.avatarColor }, (res) => resolve(res));
       });
     },
     []
@@ -278,6 +306,8 @@ export function useRoom(serverUrl: string) {
     errorBanner,
     reactions,
     createRoom,
+    deleteRoom,
+    updateProfile,
     joinRoom,
     leaveRoom,
     sendPlaybackCommand,

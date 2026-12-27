@@ -368,8 +368,10 @@ export interface ClientToServerEvents {
   'clock:ping': (clientSentMs: number, cb: (serverNowMs: number, clientSentMs: number) => void) => void;
   'rooms:list': (cb: (rooms: RoomSummary[]) => void) => void;
   'room:create': (req: CreateRoomRequest, cb: (res: { ok: boolean; room?: RoomSummary; error?: string }) => void) => void;
+  'room:delete': (roomId: string, cb: (res: { ok: boolean; error?: string }) => void) => void;
   'room:join': (req: JoinRoomRequest, cb: (res: JoinRoomResponse) => void) => void;
   'room:leave': (roomId: string) => void;
+  'profile:update': (req: { name: string; avatarColor?: string }, cb: (res: { ok: boolean; error?: string; name?: string; avatarColor?: string }) => void) => void;
   'room:settings': (req: { roomId: string; hostOnlyControl?: boolean; waitForBuffering?: boolean; passcode?: string | null }) => void;
   'playback:command': (cmd: PlaybackCommand) => void;
   'playback:buffering': (req: { roomId: string; isBuffering: boolean; bufferProgress?: number; readyToPlay?: boolean }) => void;
@@ -388,6 +390,7 @@ export interface ClientToServerEvents {
 
 export interface ServerToClientEvents {
   'rooms:updated': (rooms: RoomSummary[]) => void;
+  'room:deleted': (payload: { roomId: string; fallbackRoomId?: string }) => void;
   'room:state': (room: RoomState, serverTimeMs: number) => void;
   'room:members': (members: RoomMember[]) => void;
   'playback:sync': (playback: PlaybackState, serverTimeMs: number) => void;

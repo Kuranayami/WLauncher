@@ -568,6 +568,35 @@ async function main() {
       cb(res);
     });
 
+    socket.on('room:delete', (roomId, cb) => {
+      const res = roomManager.deleteRoom(socket.id, roomId, isLocalClient);
+      if (!res.ok) {
+        cb({ ok: false, error: res.error });
+        return;
+      }
+      io.to(roomId).emit('room:deleted', { roomId, fallbackRoomId: res.fallbackRoomId });
+      for (const sid of res.affectedSocketIds ?? []) {
+        io.sockets.sockets.get(sid)?.leave(roomId);
+      }
+      broadcastRoomSummaries();
+      cb({ ok: true });
+    });
+
+    socket.on('profile:update', (req, cb) => {
+      const res = roomManager.updateMemberProfile(socket.id, req.name, req.avatarColor);
+      if (!res.ok) {
+        cb({ ok: false, error: res.error });
+        return;
+      }
+      if (res.roomId && res.members) {
+        io.to(res.roomId).emit('room:members', res.members);
+        if (res.systemMessage) {
+          io.to(res.roomId).emit('chat:message', res.systemMessage);
+        }
+      }
+      cb({ ok: true, name: res.name, avatarColor: res.avatarColor });
+    });
+
     socket.on('room:join', (req, cb) => {
       const prevRoomId = roomManager.getRoomIdForSocket(socket.id);
       const result = roomManager.joinRoom(

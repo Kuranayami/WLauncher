@@ -145,6 +145,104 @@ export class RoomManager {
     };
   }
 
+  isUsernameTaken(name: string, excludeSocketId?: string): boolean {
+    const target = name.trim().toLowerCase();
+    if (!target) return false;
+    for (const room of this.rooms.values()) {
+      for (const member of room.members.values()) {
+        if (excludeSocketId && member.id === excludeSocketId) continue;
+        if (member.name.trim().toLowerCase() === target) return true;
+      }
+    }
+    return false;
+  }
+
+  deleteRoom(
+    socketId: string,
+    roomId: string,
+    isLocalHostClient: boolean
+  ): { ok: boolean; error?: string; affectedSocketIds?: string[]; fallbackRoomId?: string } {
+    const room = this.rooms.get(roomId);
+    if (!room) return { ok: false, error: 'Room not found.' };
+    if (this.rooms.size <= 1) {
+      return { ok: false, error: 'Cannot delete the last remaining room.' };
+    }
+    const member = room.members.get(socketId);
+    if (!isLocalHostClient && !member?.isHost) {
+      return { ok: false, error: 'Only the host can delete a room.' };
+    }
+
+    const affectedSocketIds = Array.from(room.members.keys());
+    for (const sid of affectedSocketIds) {
+      this.socketToRoom.delete(sid);
+    }
+    this.rooms.delete(roomId);
+
+    const fallbackRoomId = this.rooms.keys().next().value as string | undefined;
+    return { ok: true, affectedSocketIds, fallbackRoomId };
+  }
+
+  updateMemberProfile(
+    socketId: string,
+    name: string,
+    avatarColor?: string
+  ): {
+    ok: boolean;
+    error?: string;
+    roomId?: string;
+    members?: RoomMember[];
+    systemMessage?: ChatMessage;
+    name?: string;
+    avatarColor?: string;
+  } {
+    const cleanName = name.trim().slice(0, 28);
+    if (!cleanName || cleanName.length < 2) {
+      return { ok: false, error: 'Username must be at least 2 characters.' };
+    }
+    if (this.isUsernameTaken(cleanName, socketId)) {
+      return { ok: false, error: `Username "${cleanName}" is already taken.` };
+    }
+
+    const roomId = this.socketToRoom.get(socketId);
+    if (!roomId) {
+      return { ok: true, name: cleanName, avatarColor };
+    }
+    const room = this.rooms.get(roomId);
+    const member = room?.members.get(socketId);
+    if (!room || !member) {
+      return { ok: true, name: cleanName, avatarColor };
+    }
+
+    const oldName = member.name;
+    member.name = cleanName;
+    if (avatarColor && /^#[0-9a-fA-F]{6}$/.test(avatarColor)) {
+      member.avatarColor = avatarColor;
+    }
+
+    const systemMessage =
+      oldName !== cleanName
+        ? this.pushMessage(room, {
+            id: crypto.randomUUID(),
+            roomId,
+            senderId: 'system',
+            senderName: 'WLauncher',
+            avatarColor: '#7c3aed',
+            text: `${oldName} changed their name to ${cleanName}.`,
+            timestampMs: Date.now(),
+            isSystem: true,
+          })
+        : undefined;
+
+    return {
+      ok: true,
+      roomId,
+      members: Array.from(room.members.values()),
+      systemMessage,
+      name: member.name,
+      avatarColor: member.avatarColor,
+    };
+  }
+
   getRoomState(roomId: string): RoomState | null {
     const room = this.rooms.get(roomId);
     if (!room) return null;
@@ -188,6 +286,14 @@ export class RoomManager {
       return { ok: false, error: 'Room is full (max 12 members).' };
     }
 
+    const cleanName = name.trim().slice(0, 28);
+    if (!cleanName || cleanName.length < 2) {
+      return { ok: false, error: 'Username must be at least 2 characters.' };
+    }
+    if (this.isUsernameTaken(cleanName, socketId)) {
+      return { ok: false, error: `Username "${cleanName}" is already taken. Pick a different name.` };
+    }
+
     let leftRoomId: string | undefined;
     const prevRoomId = this.socketToRoom.get(socketId);
     if (prevRoomId && prevRoomId !== roomId) {
@@ -195,7 +301,6 @@ export class RoomManager {
       leftRoomId = prevRoomId;
     }
 
-    const cleanName = name.trim().slice(0, 28) || 'Guest';
     const hasExistingHost = Array.from(room.members.values()).some((m) => m.isHost);
     const isHost = isLocalHostClient || !hasExistingHost;
 

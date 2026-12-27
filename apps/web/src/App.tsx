@@ -32,6 +32,7 @@ import { TorrentsPanel } from './components/TorrentsPanel';
 import { WatchlistPanel } from './components/WatchlistPanel';
 import { ThemePickerModal } from './components/ThemePickerModal';
 import { DesktopTitlebar } from './components/DesktopTitlebar';
+import { ProfileModal } from './components/ProfileModal';
 
 type NavSection = 'watch' | 'discover' | 'torrents' | 'watchlist';
 
@@ -108,6 +109,7 @@ export default function App() {
   const [mediaPickerOpen, setMediaPickerOpen] = useState(false);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [activeThemeId, setActiveThemeId] = useState<ThemeId>(() => getSavedThemeId());
   const [currentVideoTimeSec, setCurrentVideoTimeSec] = useState(0);
   const [seekTrigger, setSeekTrigger] = useState<{ seq: number; sec: number } | null>(null);
@@ -132,6 +134,8 @@ export default function App() {
     errorBanner,
     reactions,
     createRoom,
+    deleteRoom,
+    updateProfile,
     joinRoom,
     leaveRoom,
     sendPlaybackCommand,
@@ -238,6 +242,22 @@ export default function App() {
     setActiveThemeId(id);
   };
 
+  const handleSaveProfile = async (next: UserProfile) => {
+    const res = await updateProfile(next);
+    if (!res.ok) return { ok: false, error: res.error };
+    const updated: UserProfile = {
+      name: res.name || next.name,
+      avatarColor: res.avatarColor || next.avatarColor,
+    };
+    setProfile(updated);
+    try {
+      localStorage.setItem('wlauncher_profile', JSON.stringify(updated));
+    } catch {
+      // ignore
+    }
+    return { ok: true };
+  };
+
   // Seamless Reconnecting Splash on Browser Reload
   if (!room && autoRejoining) {
     return (
@@ -302,20 +322,20 @@ export default function App() {
   const isLocalHost = Boolean(serverInfo?.hostIsLocalRequest);
 
   return (
-    <div className="h-screen w-screen wl-bg-app text-slate-100 flex flex-col overflow-hidden">
+    <div className="h-[100dvh] w-screen wl-bg-app text-slate-100 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
       <DesktopTitlebar
         roomName={room.name}
         onOpenTheme={() => setThemeModalOpen(true)}
         onOpenShare={() => setShareModalOpen(true)}
       />
       {/* Top Room Header Bar */}
-      <header className="h-13 px-3.5 wl-glass border-b flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="min-h-12 py-1.5 px-3 wl-glass border-b flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           {activeNav === 'watch' && (
             <button
               type="button"
               onClick={() => setShowLeftSidebar((v) => !v)}
-              className={`p-1.5 rounded-lg transition cursor-pointer ${
+              className={`hidden md:inline-flex p-1.5 rounded-lg transition cursor-pointer shrink-0 ${
                 showLeftSidebar ? 'bg-white/10 text-white' : 'text-slate-400 hover:bg-white/5 hover:text-white'
               }`}
               title="Toggle rooms & queue sidebar"
@@ -329,10 +349,10 @@ export default function App() {
               {activeNav === 'watch'
                 ? `#${room.name}`
                 : activeNav === 'discover'
-                  ? 'Seanime Discover'
+                  ? 'Discover'
                   : activeNav === 'torrents'
-                    ? 'Torrent Browser & Streamer'
-                    : 'Shared Watchlist'}
+                    ? 'Torrents'
+                    : 'Watchlist'}
             </span>
             {room.currentMedia && (
               <button
@@ -354,11 +374,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setStageMode('cinema')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
+                className={`px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
                   stageMode === 'cinema'
                     ? 'wl-btn-accent'
                     : 'text-slate-400 hover:text-white'
                 }`}
+                title="Theater Mode"
               >
                 <Tv className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Theater</span>
@@ -366,11 +387,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setStageMode('call-grid')}
-                className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
+                className={`px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition cursor-pointer ${
                   stageMode === 'call-grid'
                     ? 'wl-btn-accent'
                     : 'text-slate-400 hover:text-white'
                 }`}
+                title="Video Call Grid"
               >
                 <LayoutGrid className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Call Grid</span>
@@ -381,19 +403,21 @@ export default function App() {
           <button
             type="button"
             onClick={() => setMediaPickerOpen(true)}
-            className="px-2.5 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer transition"
+            className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 cursor-pointer transition"
+            title="Load Anime or Movie"
           >
-            <Film className="w-3.5 h-3.5 wl-accent-text" />
+            <Film className="w-4 h-4 sm:w-3.5 sm:h-3.5 wl-accent-text" />
             <span className="hidden sm:inline">Media</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShareModalOpen(true)}
-            className="px-3.5 py-1.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            className="p-1.5 sm:px-3.5 sm:py-1.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            title="Share Room Link & QR Code"
           >
-            <Link2 className="w-3.5 h-3.5" />
-            <span>Share Link</span>
+            <Link2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            <span className="hidden sm:inline">Share Link</span>
           </button>
 
           <span className="hidden lg:inline-flex items-center gap-1 text-xs text-slate-400 px-2">
@@ -496,13 +520,15 @@ export default function App() {
             >
               <Palette className="w-4 h-4 wl-accent-text" />
             </button>
-            <div
-              title={`Signed in as ${profile.name || 'Guest'}`}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold text-white border border-white/20 shadow"
+            <button
+              type="button"
+              onClick={() => setProfileModalOpen(true)}
+              title={`Edit Profile (${profile.name || 'Guest'})`}
+              className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold text-white border border-white/25 hover:ring-2 hover:ring-white/60 shadow transition cursor-pointer"
               style={{ backgroundColor: profile.avatarColor }}
             >
               {(profile.name[0] || '?').toUpperCase()}
-            </div>
+            </button>
           </div>
         </nav>
 
@@ -513,19 +539,24 @@ export default function App() {
               rooms={rooms}
               currentRoom={room}
               selfId={selfId}
+              profile={profile}
               speakingPeers={rtc.speakingPeers}
               canControl={canControl}
+              canManageRooms={isRoomHost || isLocalHost}
               onSwitchRoom={(nextRoomId) => {
                 if (rtc.inCall) rtc.leaveCall();
                 void joinRoom(nextRoomId, profile);
               }}
-              onCreateRoom={async (name) => {
-                const res = await createRoom(name);
+              onCreateRoom={async (name, passcode) => {
+                const res = await createRoom(name, undefined, passcode);
                 if (res.ok && res.room) {
                   if (rtc.inCall) rtc.leaveCall();
-                  await joinRoom(res.room.id, profile);
+                  await joinRoom(res.room.id, profile, passcode);
                 }
+                return { ok: res.ok, error: res.error };
               }}
+              onDeleteRoom={deleteRoom}
+              onOpenEditProfile={() => setProfileModalOpen(true)}
               onOpenShare={() => setShareModalOpen(true)}
               onOpenMediaPicker={() => setMediaPickerOpen(true)}
               onRemoveQueueItem={removeFromQueue}
@@ -685,7 +716,7 @@ export default function App() {
       </div>
 
       {/* Mobile Bottom Navigation Bar (Android / Phone UX) */}
-      <nav className="sm:hidden h-14 wl-bg-rail border-t flex items-center justify-around px-1 shrink-0 pb-[env(safe-area-inset-bottom)]">
+      <nav className="sm:hidden min-h-14 wl-bg-rail border-t flex items-center justify-around px-1 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] shrink-0">
         {[
           { id: 'watch', label: 'Watch', icon: Tv },
           { id: 'discover', label: 'Discover', icon: Compass },
@@ -745,20 +776,28 @@ export default function App() {
                 rooms={rooms}
                 currentRoom={room}
                 selfId={selfId}
+                profile={profile}
                 speakingPeers={rtc.speakingPeers}
                 canControl={canControl}
+                canManageRooms={isRoomHost || isLocalHost}
                 onSwitchRoom={(nextRoomId) => {
                   if (rtc.inCall) rtc.leaveCall();
                   void joinRoom(nextRoomId, profile);
                   setMobileDrawer('none');
                 }}
-                onCreateRoom={async (name) => {
-                  const res = await createRoom(name);
+                onCreateRoom={async (name, passcode) => {
+                  const res = await createRoom(name, undefined, passcode);
                   if (res.ok && res.room) {
                     if (rtc.inCall) rtc.leaveCall();
-                    await joinRoom(res.room.id, profile);
+                    await joinRoom(res.room.id, profile, passcode);
                     setMobileDrawer('none');
                   }
+                  return { ok: res.ok, error: res.error };
+                }}
+                onDeleteRoom={deleteRoom}
+                onOpenEditProfile={() => {
+                  setMobileDrawer('none');
+                  setProfileModalOpen(true);
                 }}
                 onOpenShare={() => {
                   setMobileDrawer('none');
@@ -825,6 +864,13 @@ export default function App() {
         activeThemeId={activeThemeId}
         onSelectTheme={handleSelectTheme}
         onClose={() => setThemeModalOpen(false)}
+      />
+
+      <ProfileModal
+        open={profileModalOpen}
+        profile={profile}
+        onSave={handleSaveProfile}
+        onClose={() => setProfileModalOpen(false)}
       />
     </div>
   );
