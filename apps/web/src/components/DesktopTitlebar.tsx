@@ -106,9 +106,8 @@ export function DesktopTitlebar({ roomName, onOpenTheme, onOpenShare }: DesktopT
         void handleToggleMaximize();
       }}
       style={{
-        background:
-          'linear-gradient(90deg, var(--wl-bg-rail) 0%, color-mix(in srgb, var(--wl-accent) 28%, var(--wl-bg-panel)) 48%, color-mix(in srgb, var(--wl-accent-2) 24%, var(--wl-accent) 32%) 100%)',
-        borderBottom: '1px solid rgba(255,255,255,0.1)',
+        background: 'var(--wl-titlebar-bg)',
+        borderBottom: '1px solid var(--wl-border)',
       }}
       className="h-10 w-full px-3 flex items-center justify-between gap-2 select-none shrink-0 z-50"
     >
@@ -116,9 +115,9 @@ export function DesktopTitlebar({ roomName, onOpenTheme, onOpenShare }: DesktopT
       <div data-tauri-drag-region className="flex items-center gap-2.5 min-w-0">
         <div
           data-tauri-drag-region
-          className="w-6 h-6 rounded-lg bg-white/15 border border-white/25 flex items-center justify-center shrink-0"
+          className="w-6 h-6 rounded-md bg-white text-[#09090b] flex items-center justify-center shrink-0"
         >
-          <Tv className="w-3.5 h-3.5 text-white pointer-events-none" />
+          <Tv className="w-3.5 h-3.5 pointer-events-none" />
         </div>
         <div data-tauri-drag-region className="flex items-center gap-2 min-w-0">
           <span data-tauri-drag-region className="text-[13px] font-bold tracking-tight text-white">

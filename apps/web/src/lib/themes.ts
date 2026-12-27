@@ -1,4 +1,4 @@
-export type ThemeId = 'obsidian' | 'amoled' | 'sakura' | 'crimson' | 'emerald';
+export type ThemeId = 'strata' | 'obsidian' | 'amoled' | 'sakura' | 'crimson' | 'emerald';
 
 export interface WLauncherTheme {
   id: ThemeId;
@@ -15,9 +15,37 @@ export interface WLauncherTheme {
 
 export const WLAUNCHER_THEMES: WLauncherTheme[] = [
   {
+    id: 'strata',
+    name: 'Strata Carbon',
+    tagline: 'Minimalist matte carbon monochrome with crisp white accents',
+    preview: {
+      bg: '#0a0a0b',
+      panel: '#141416',
+      accent1: '#ffffff',
+      accent2: '#a1a1aa',
+    },
+    vars: {
+      '--wl-bg-app': '#0a0a0b',
+      '--wl-bg-rail': '#0c0c0e',
+      '--wl-bg-panel': '#111113',
+      '--wl-bg-elevated': '#18181b',
+      '--wl-bg-input': '#0d0d0f',
+      '--wl-border': 'rgba(255, 255, 255, 0.08)',
+      '--wl-accent': '#f4f4f5',
+      '--wl-accent-2': '#ffffff',
+      '--wl-btn-text': '#09090b',
+      '--wl-btn-shadow': 'rgba(255, 255, 255, 0.14)',
+      '--wl-accent-soft': 'rgba(255, 255, 255, 0.09)',
+      '--wl-accent-border': 'rgba(255, 255, 255, 0.24)',
+      '--wl-ambient': 'rgba(255, 255, 255, 0.035)',
+      '--wl-ambient-2': 'rgba(255, 255, 255, 0.02)',
+      '--wl-titlebar-bg': '#0c0c0e',
+    },
+  },
+  {
     id: 'obsidian',
     name: 'Obsidian Violet',
-    tagline: 'Signature Seanime × Discord dark cinema',
+    tagline: 'Seanime × Discord midnight indigo with violet-to-cyan accents',
     preview: {
       bg: '#06080f',
       panel: '#0e111d',
@@ -33,10 +61,13 @@ export const WLAUNCHER_THEMES: WLauncherTheme[] = [
       '--wl-border': 'rgba(255, 255, 255, 0.08)',
       '--wl-accent': '#8b5cf6',
       '--wl-accent-2': '#22d3ee',
+      '--wl-btn-text': '#ffffff',
+      '--wl-btn-shadow': 'rgba(139, 92, 246, 0.5)',
       '--wl-accent-soft': 'rgba(139, 92, 246, 0.18)',
       '--wl-accent-border': 'rgba(139, 92, 246, 0.45)',
       '--wl-ambient': 'rgba(124, 58, 237, 0.16)',
       '--wl-ambient-2': 'rgba(34, 211, 238, 0.10)',
+      '--wl-titlebar-bg': 'linear-gradient(90deg, #05060b 0%, #24194d 48%, #154159 100%)',
     },
   },
   {
@@ -58,10 +89,13 @@ export const WLAUNCHER_THEMES: WLauncherTheme[] = [
       '--wl-border': 'rgba(255, 255, 255, 0.09)',
       '--wl-accent': '#3b82f6',
       '--wl-accent-2': '#38bdf8',
+      '--wl-btn-text': '#ffffff',
+      '--wl-btn-shadow': 'rgba(59, 130, 246, 0.48)',
       '--wl-accent-soft': 'rgba(59, 130, 246, 0.18)',
       '--wl-accent-border': 'rgba(56, 189, 248, 0.45)',
       '--wl-ambient': 'rgba(56, 189, 248, 0.13)',
       '--wl-ambient-2': 'rgba(59, 130, 246, 0.09)',
+      '--wl-titlebar-bg': 'linear-gradient(90deg, #000000 0%, #102447 50%, #0e3854 100%)',
     },
   },
   {
@@ -83,10 +117,13 @@ export const WLAUNCHER_THEMES: WLauncherTheme[] = [
       '--wl-border': 'rgba(244, 114, 182, 0.12)',
       '--wl-accent': '#f43f5e',
       '--wl-accent-2': '#d946ef',
+      '--wl-btn-text': '#ffffff',
+      '--wl-btn-shadow': 'rgba(244, 63, 94, 0.48)',
       '--wl-accent-soft': 'rgba(244, 63, 94, 0.18)',
       '--wl-accent-border': 'rgba(244, 63, 94, 0.48)',
       '--wl-ambient': 'rgba(244, 63, 94, 0.16)',
       '--wl-ambient-2': 'rgba(217, 70, 239, 0.11)',
+      '--wl-titlebar-bg': 'linear-gradient(90deg, #06040a 0%, #42122b 50%, #44164d 100%)',
     },
   },
   {
@@ -108,10 +145,13 @@ export const WLAUNCHER_THEMES: WLauncherTheme[] = [
       '--wl-border': 'rgba(255, 255, 255, 0.09)',
       '--wl-accent': '#e11d48',
       '--wl-accent-2': '#f59e0b',
+      '--wl-btn-text': '#ffffff',
+      '--wl-btn-shadow': 'rgba(225, 29, 72, 0.45)',
       '--wl-accent-soft': 'rgba(225, 29, 72, 0.18)',
       '--wl-accent-border': 'rgba(245, 158, 11, 0.42)',
       '--wl-ambient': 'rgba(225, 29, 72, 0.15)',
       '--wl-ambient-2': 'rgba(245, 158, 11, 0.09)',
+      '--wl-titlebar-bg': 'linear-gradient(90deg, #060405 0%, #3d0f1d 50%, #4a2a0b 100%)',
     },
   },
   {
@@ -133,15 +173,18 @@ export const WLAUNCHER_THEMES: WLauncherTheme[] = [
       '--wl-border': 'rgba(52, 211, 153, 0.11)',
       '--wl-accent': '#10b981',
       '--wl-accent-2': '#06b6d4',
+      '--wl-btn-text': '#ffffff',
+      '--wl-btn-shadow': 'rgba(16, 185, 129, 0.45)',
       '--wl-accent-soft': 'rgba(16, 185, 129, 0.18)',
       '--wl-accent-border': 'rgba(16, 185, 129, 0.45)',
       '--wl-ambient': 'rgba(16, 185, 129, 0.15)',
       '--wl-ambient-2': 'rgba(6, 182, 212, 0.10)',
+      '--wl-titlebar-bg': 'linear-gradient(90deg, #030706 0%, #0b3329 50%, #0a3442 100%)',
     },
   },
 ];
 
-const THEME_STORAGE_KEY = 'wlauncher_theme_id';
+const THEME_STORAGE_KEY = 'wlauncher_theme_v2';
 
 export function getSavedThemeId(): ThemeId {
   try {
@@ -152,7 +195,7 @@ export function getSavedThemeId(): ThemeId {
   } catch {
     // ignore
   }
-  return 'obsidian';
+  return 'strata';
 }
 
 export function applyTheme(themeId: ThemeId): WLauncherTheme {

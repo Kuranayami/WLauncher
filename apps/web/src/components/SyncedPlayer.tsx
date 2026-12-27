@@ -920,23 +920,23 @@ export function SyncedPlayer({
       ) : (
         /* Empty Cinema Stage */
         <div className="flex flex-col items-center justify-center text-center p-8 max-w-md mx-auto">
-          <div className="w-20 h-20 rounded-3xl bg-gradient-to-br from-violet-600/25 via-fuchsia-500/15 to-cyan-500/25 border border-violet-500/35 flex items-center justify-center mb-5 shadow-2xl shadow-violet-900/30">
-            <Sparkles className="w-9 h-9 text-violet-300" />
+          <div className="w-18 h-18 rounded-2xl wl-bg-elevated border flex items-center justify-center mb-5 shadow-2xl">
+            <Sparkles className="w-8 h-8 text-zinc-200" />
           </div>
           <h3 className="text-xl font-extrabold text-white mb-2 tracking-tight">Ready for Watch Night</h3>
-          <p className="text-xs text-slate-400 leading-relaxed mb-6">
+          <p className="text-xs text-zinc-400 leading-relaxed mb-6">
             Pick an anime episode or movie from your PC, paste a stream link, or stream from your Torrent Browser. WLauncher preloads the video before watching so there&apos;s zero mid-watch lag.
           </p>
           <button
             type="button"
             onClick={onOpenMediaPicker}
-            className="px-6 py-3 rounded-2xl wl-btn-accent text-sm font-bold flex items-center gap-2 cursor-pointer"
+            className="px-6 py-3 rounded-xl wl-btn-accent text-sm font-bold flex items-center gap-2 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             Choose Anime or Movie
           </button>
-          <p className="text-[11px] text-slate-500 mt-4 flex items-center gap-1.5">
-            <Zap className="w-3.5 h-3.5 text-cyan-400" />
+          <p className="text-[11px] text-zinc-500 mt-4 flex items-center gap-1.5">
+            <Zap className="w-3.5 h-3.5 text-zinc-300" />
             Friends stream directly from your localhost server—zero extra downloads
           </p>
         </div>

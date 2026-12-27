@@ -1,31 +1,34 @@
 @import "tailwindcss";
 
 :root {
-  --wl-bg-app: #06080f;
-  --wl-bg-rail: #05060b;
-  --wl-bg-panel: #0c0f1a;
-  --wl-bg-elevated: #131828;
-  --wl-bg-input: #080b13;
+  --wl-bg-app: #0a0a0b;
+  --wl-bg-rail: #0c0c0e;
+  --wl-bg-panel: #111113;
+  --wl-bg-elevated: #18181b;
+  --wl-bg-input: #0d0d0f;
   --wl-border: rgba(255, 255, 255, 0.08);
-  --wl-accent: #8b5cf6;
-  --wl-accent-2: #22d3ee;
-  --wl-accent-soft: rgba(139, 92, 246, 0.18);
-  --wl-accent-border: rgba(139, 92, 246, 0.45);
-  --wl-ambient: rgba(124, 58, 237, 0.16);
-  --wl-ambient-2: rgba(34, 211, 238, 0.1);
+  --wl-accent: #f4f4f5;
+  --wl-accent-2: #ffffff;
+  --wl-btn-text: #09090b;
+  --wl-btn-shadow: rgba(255, 255, 255, 0.14);
+  --wl-accent-soft: rgba(255, 255, 255, 0.09);
+  --wl-accent-border: rgba(255, 255, 255, 0.24);
+  --wl-ambient: rgba(255, 255, 255, 0.035);
+  --wl-ambient-2: rgba(255, 255, 255, 0.02);
+  --wl-titlebar-bg: #0c0c0e;
 }
 
 @layer base {
   body {
     background-color: var(--wl-bg-app);
-    color: #f1f5f9;
+    color: #f4f4f5;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     transition: background-color 0.25s ease;
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: var(--wl-accent-border) transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
   }
 
   ::-webkit-scrollbar {
@@ -38,24 +41,24 @@
   }
 
   ::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.22);
+    background: rgba(255, 255, 255, 0.16);
     border-radius: 9999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: var(--wl-accent);
+    background: rgba(255, 255, 255, 0.34);
   }
 }
 
-/* Theme-reactive luxury cinema surfaces & accents */
+/* Theme-reactive Strata Carbon & Cinema surfaces */
 .wl-bg-app {
   background-color: var(--wl-bg-app);
 }
 
 .wl-bg-ambient {
   background:
-    radial-gradient(ellipse 70% 45% at 25% 0%, var(--wl-ambient), transparent 60%),
-    radial-gradient(ellipse 55% 40% at 85% 10%, var(--wl-ambient-2), transparent 55%),
+    radial-gradient(ellipse 65% 40% at 30% 0%, var(--wl-ambient), transparent 60%),
+    radial-gradient(ellipse 50% 35% at 85% 10%, var(--wl-ambient-2), transparent 55%),
     var(--wl-bg-app);
 }
 
@@ -80,7 +83,7 @@
 }
 
 .wl-glass {
-  background: color-mix(in srgb, var(--wl-bg-panel) 84%, transparent);
+  background: color-mix(in srgb, var(--wl-bg-panel) 90%, transparent);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   border-color: var(--wl-border);
@@ -88,15 +91,18 @@
 
 .wl-btn-accent {
   background: linear-gradient(135deg, var(--wl-accent), var(--wl-accent-2));
-  color: #ffffff;
-  box-shadow: 0 8px 24px -6px color-mix(in srgb, var(--wl-accent) 55%, transparent);
+  color: var(--wl-btn-text);
+  box-shadow: 0 6px 20px -6px var(--wl-btn-shadow);
   transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease;
 }
 
+.wl-btn-accent svg {
+  color: var(--wl-btn-text);
+}
+
 .wl-btn-accent:hover:not(:disabled) {
-  filter: brightness(1.08);
+  filter: brightness(0.95);
   transform: translateY(-1px);
-  box-shadow: 0 12px 28px -6px color-mix(in srgb, var(--wl-accent) 70%, transparent);
 }
 
 .wl-pill-active {
@@ -117,21 +123,21 @@ input[type="range"].w-slider {
 }
 
 input[type="range"].w-slider::-webkit-slider-runnable-track {
-  height: 5px;
+  height: 4px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.18);
 }
 
 input[type="range"].w-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  height: 13px;
-  width: 13px;
+  height: 12px;
+  width: 12px;
   border-radius: 9999px;
   background: #ffffff;
-  border: 2px solid var(--wl-accent);
+  border: 2px solid #09090b;
   margin-top: -4px;
-  box-shadow: 0 0 10px var(--wl-accent);
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.45);
   transition: transform 0.15s ease;
 }
 
@@ -141,8 +147,8 @@ input[type="range"].w-slider:hover::-webkit-slider-thumb {
 
 /* Styled anime subtitle cues */
 video::cue {
-  background: rgba(4, 6, 12, 0.8);
-  color: #f8fafc;
+  background: rgba(8, 8, 10, 0.82);
+  color: #f4f4f5;
   font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
   font-size: 1.15em;
   line-height: 1.38;
@@ -185,7 +191,7 @@ video::cue {
   background: linear-gradient(
     90deg,
     rgba(255, 255, 255, 0.03) 25%,
-    var(--wl-accent-soft) 50%,
+    rgba(255, 255, 255, 0.08) 50%,
     rgba(255, 255, 255, 0.03) 75%
   );
   background-size: 200% 100%;

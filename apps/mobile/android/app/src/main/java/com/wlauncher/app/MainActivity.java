@@ -23,7 +23,7 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
 
         // Enforce dark system bars and exact system-bar insets (works on Android 8 through Android 15+ edge-to-edge!)
-        int darkCinemaBg = Color.parseColor("#06080F");
+        int darkCinemaBg = Color.parseColor("#0A0A0B");
         WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
         getWindow().setStatusBarColor(darkCinemaBg);
         getWindow().setNavigationBarColor(darkCinemaBg);
