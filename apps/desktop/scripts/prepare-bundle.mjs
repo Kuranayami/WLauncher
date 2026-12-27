@@ -17,6 +17,38 @@ fs.rmSync(resourcesDir, { recursive: true, force: true });
 fs.mkdirSync(outServerDir, { recursive: true });
 fs.mkdirSync(outWebDir, { recursive: true });
 
+// Stub optional native addons (webtorrent/ws fall back cleanly to pure JS TCP/UDP)
+const optionalNativeStubPlugin = {
+  name: 'stub-optional-native',
+  setup(buildApi) {
+    const stubbed = /^(utp-native|bufferutil|utf-8-validate|webrtc-polyfill|node-datachannel(\/.*)?)$/;
+    buildApi.onResolve({ filter: stubbed }, (args) => ({
+      path: args.path,
+      namespace: 'wl-stub',
+    }));
+    buildApi.onLoad({ filter: /.*/, namespace: 'wl-stub' }, (args) => {
+      if (args.path === 'utp-native') {
+        return { contents: 'export default null;', loader: 'js' };
+      }
+      return {
+        contents: `
+          export const PeerConnection = undefined;
+          export const RtcpReceivingSession = undefined;
+          export const Video = undefined;
+          export const Audio = undefined;
+          export const cleanup = () => {};
+          export const initLogger = () => {};
+          export const RTCPeerConnection = undefined;
+          export const RTCSessionDescription = undefined;
+          export const RTCIceCandidate = undefined;
+          export default null;
+        `,
+        loader: 'js',
+      };
+    });
+  },
+};
+
 console.log('[prepare-bundle] Bundling WLauncher server with esbuild...');
 await build({
   entryPoints: [serverEntry],
@@ -27,12 +59,10 @@ await build({
   format: 'esm',
   minify: true,
   sourcemap: false,
-  // Provide CJS require() shim inside ESM bundle for CJS dependencies (fastify/socket.io/qrcode/webtorrent)
+  plugins: [optionalNativeStubPlugin],
   banner: {
     js: `import { createRequire as __wlCreateRequire } from 'node:module'; const require = __wlCreateRequire(import.meta.url);`,
   },
-  // Exclude optional native addons that webtorrent/ws gracefully fall back from in pure JS
-  external: ['utp-native', 'bufferutil', 'utf-8-validate', 'node-datachannel'],
 });
 
 if (!fs.existsSync(webDistDir)) {

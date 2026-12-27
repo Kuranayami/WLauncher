@@ -37,7 +37,7 @@ export class TorrentManager {
     this.downloadDir = downloadDir;
     this.ffmpegPath = ffmpegPath;
     fs.mkdirSync(downloadDir, { recursive: true });
-    this.client = new WebTorrent();
+    this.client = new WebTorrent({ utp: false });
     this.client.on('error', (err) => {
       console.error('[TorrentManager] client error:', err);
     });

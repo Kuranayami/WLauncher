@@ -74,15 +74,27 @@ struct ServerLaunchConfig {
     data_dir: Option<PathBuf>,
 }
 
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
 fn locate_server_launch(app: &tauri::App) -> Option<ServerLaunchConfig> {
     let app_data_dir = app
         .path()
         .app_local_data_dir()
         .ok()
-        .map(|p| p.join("data"));
+        .map(|p| strip_verbatim_prefix(p).join("data"));
 
     // 1. Check bundled Tauri resources first (works in installed .exe / .msi on ANY Windows 11 PC!)
-    if let Ok(res_dir) = app.path().resource_dir() {
+    if let Ok(raw_res_dir) = app.path().resource_dir() {
+        let res_dir = strip_verbatim_prefix(raw_res_dir);
         for base in [res_dir.join("resources"), res_dir.clone()] {
             let bundled_entry = base.join("server").join("index.mjs");
             if bundled_entry.exists() {
@@ -157,10 +169,15 @@ fn spawn_localhost_server(app: &tauri::App) -> Option<Child> {
     if let Some(web_dir) = &cfg.web_dir {
         cmd.env("WLAUNCHER_WEB_DIR", web_dir);
     }
+    let mut stderr_cfg = Stdio::null();
     if let Some(data_dir) = &cfg.data_dir {
         let _ = std::fs::create_dir_all(data_dir);
         cmd.env("WLAUNCHER_DATA_DIR", data_dir);
+        if let Ok(log_file) = std::fs::File::create(data_dir.join("server.log")) {
+            stderr_cfg = Stdio::from(log_file);
+        }
     }
+    cmd.stderr(stderr_cfg);
 
     // Prevent black terminal console window from flashing on Windows 11
     #[cfg(target_os = "windows")]
