@@ -40,12 +40,63 @@ function isLoopbackAddress(addr?: string | null): boolean {
   );
 }
 
-function isLocalHostRequest(ip: string, headers: Record<string, string | string[] | undefined>): boolean {
-  // If request arrived through a reverse proxy / tunnel (Cloudflare, ngrok, etc.), treat as remote
-  if (headers['cf-connecting-ip'] || headers['x-forwarded-for'] || headers['x-real-ip']) {
+function isLoopbackHostHeader(hostHeader?: string | string[]): boolean {
+  if (!hostHeader) return true; // non-HTTP / direct socket without host
+  const raw = (Array.isArray(hostHeader) ? hostHeader[0] : hostHeader).trim().toLowerCase();
+  const hostname = raw.startsWith('[')
+    ? raw.slice(0, raw.indexOf(']') + 1)
+    : raw.split(':')[0];
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+}
+
+function isAllowedLocalOrigin(originHeader?: string | string[]): boolean {
+  if (!originHeader) return true; // same-origin / non-browser client
+  const raw = (Array.isArray(originHeader) ? originHeader[0] : originHeader).trim().toLowerCase();
+  if (raw === 'tauri://localhost' || raw === 'http://tauri.localhost' || raw === 'https://tauri.localhost') {
+    return true;
+  }
+  try {
+    const u = new URL(raw);
+    return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+  } catch {
     return false;
   }
-  return isLoopbackAddress(ip);
+}
+
+const PROXY_HEADERS = [
+  'cf-connecting-ip',
+  'cf-ray',
+  'cf-visitor',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-real-ip',
+  'forwarded',
+  'via',
+  'true-client-ip',
+];
+
+function isLocalHostRequest(ip: string, headers: Record<string, string | string[] | undefined>): boolean {
+  if (!isLoopbackAddress(ip)) return false;
+  for (const h of PROXY_HEADERS) {
+    if (headers[h]) return false;
+  }
+  if (!isLoopbackHostHeader(headers['host'])) return false;
+  if (!isAllowedLocalOrigin(headers['origin'])) return false;
+  const fetchSite = headers['sec-fetch-site'];
+  if (fetchSite === 'cross-site') return false;
+  return true;
+}
+
+const ALLOWED_VIDEO_UPLOAD_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.ts', '.ogv']);
+const ALLOWED_SUB_UPLOAD_EXTS = new Set(['.vtt', '.srt', '.ass', '.ssa']);
+const MAX_SUBTITLE_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+
+function isSafeStreamOrSubUrl(url?: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 2048) return false;
+  if (trimmed.startsWith('/api/')) return true;
+  return /^https?:\/\//i.test(trimmed);
 }
 
 async function main() {
@@ -53,8 +104,17 @@ async function main() {
   await app.register(cors, { origin: true, credentials: true });
   await app.register(multipart, {
     limits: {
-      fileSize: 4 * 1024 * 1024 * 1024, // 4GB max local upload
+      fileSize: 4 * 1024 * 1024 * 1024, // 4GB max local host upload
+      files: 1,
     },
+  });
+
+  // Security headers on all HTTP responses
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'SAMEORIGIN');
+    reply.header('Referrer-Policy', 'no-referrer');
+    return payload;
   });
 
   const roomManager = new RoomManager();
@@ -83,7 +143,17 @@ async function main() {
 
   app.get('/api/samples', async () => SAMPLE_MEDIA);
 
-  app.get('/api/media/list', async () => mediaManager.listRegisteredMedia());
+  app.get('/api/media/list', async (req) => {
+    const local = isLocalHostRequest(req.ip, req.headers);
+    return mediaManager.listRegisteredMedia().map((f) => ({
+      id: f.id,
+      title: f.title,
+      mimeType: f.mimeType,
+      sizeBytes: f.sizeBytes,
+      ext: f.ext,
+      ...(local ? { filePath: f.filePath } : {}),
+    }));
+  });
 
   // Host-only local filesystem browser (blocked for remote tunnel visitors)
   app.get('/api/host/browse', async (req, reply) => {
@@ -129,11 +199,19 @@ async function main() {
   });
 
   app.post('/api/media/upload', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the localhost host can upload video files to the host PC.' });
+    }
     const file = await req.file();
     if (!file) {
       return reply.code(400).send({ error: 'No file uploaded.' });
     }
-    const safeName = file.filename.replace(/[^a-zA-Z0-9._ -]/g, '_');
+    const ext = path.extname(file.filename).toLowerCase();
+    if (!ALLOWED_VIDEO_UPLOAD_EXTS.has(ext)) {
+      file.file.resume();
+      return reply.code(400).send({ error: 'Unsupported video file type.' });
+    }
+    const safeName = path.basename(file.filename).replace(/[^a-zA-Z0-9._ -]/g, '_');
     const targetPath = path.join(mediaManager.uploadDir, `${Date.now()}-${safeName}`);
     await pipeline(file.file, fs.createWriteStream(targetPath));
     const media = mediaManager.registerLocalVideo(targetPath, 'Upload');
@@ -141,14 +219,28 @@ async function main() {
   });
 
   app.post('/api/subtitles/upload', async (req, reply) => {
-    const file = await req.file();
+    const file = await req.file({ limits: { fileSize: MAX_SUBTITLE_UPLOAD_BYTES } });
     if (!file) {
       return reply.code(400).send({ error: 'No subtitle uploaded.' });
     }
-    const safeName = file.filename.replace(/[^a-zA-Z0-9._ -]/g, '_');
+    const ext = path.extname(file.filename).toLowerCase();
+    if (!ALLOWED_SUB_UPLOAD_EXTS.has(ext)) {
+      file.file.resume();
+      return reply.code(400).send({ error: 'Only .vtt, .srt, .ass, and .ssa subtitle files are allowed.' });
+    }
+    const safeName = path.basename(file.filename).replace(/[^a-zA-Z0-9._ -]/g, '_');
     const targetPath = path.join(mediaManager.uploadDir, `${Date.now()}-${safeName}`);
-    await pipeline(file.file, fs.createWriteStream(targetPath));
-    return mediaManager.registerLocalSubtitle(targetPath, file.filename);
+    try {
+      await pipeline(file.file, fs.createWriteStream(targetPath));
+      if (file.file.truncated) {
+        fs.rmSync(targetPath, { force: true });
+        return reply.code(413).send({ error: 'Subtitle file exceeds 5 MB limit.' });
+      }
+      return mediaManager.registerLocalSubtitle(targetPath, safeName);
+    } catch (err) {
+      fs.rmSync(targetPath, { force: true });
+      return reply.code(400).send({ error: (err as Error).message });
+    }
   });
 
   app.get('/api/media/:id/stream', (req, reply) => {
@@ -161,14 +253,20 @@ async function main() {
     mediaManager.serveSubtitle(req, reply, id);
   });
 
-  app.get('/api/media/:id/embedded-sub/:streamIndex', (req, reply) => {
+  app.get('/api/media/:id/embedded-sub/:streamIndex', async (req, reply) => {
     const { id, streamIndex } = req.params as { id: string; streamIndex: string };
-    mediaManager.serveEmbeddedSubtitle(reply, id, Number(streamIndex));
+    await mediaManager.serveEmbeddedSubtitle(reply, id, Number(streamIndex));
   });
 
   // --- Phase 2: Seanime-Style Catalog (AniList + TMDB) & Watchlist API ---
 
-  app.get('/api/host/config', async () => catalogManager.getConfigSummary());
+  app.get('/api/host/config', async (req) => {
+    const cfg = catalogManager.getConfigSummary();
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return { hasTmdbApiKey: cfg.hasTmdbApiKey, downloadDir: '' };
+    }
+    return cfg;
+  });
 
   app.post('/api/host/config', async (req, reply) => {
     if (!isLocalHostRequest(req.ip, req.headers)) {
@@ -211,25 +309,37 @@ async function main() {
   app.get('/api/watchlist', async () => catalogManager.listWatchlist());
 
   app.post('/api/watchlist', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the localhost host can modify the shared watchlist.' });
+    }
     const body = req.body as {
       item?: any;
       status?: 'watching' | 'plan' | 'completed';
       watchedEpisodes?: number;
     };
-    if (!body?.item?.id) {
+    if (!body?.item?.id || typeof body.item.id !== 'string' || typeof body.item.title !== 'string') {
       return reply.code(400).send({ error: 'Valid catalog item required.' });
+    }
+    if (catalogManager.listWatchlist().length >= 500) {
+      return reply.code(400).send({ error: 'Watchlist limit reached (500 items).' });
     }
     return catalogManager.upsertWatchlist(body.item, body.status ?? 'watching', body.watchedEpisodes ?? 0);
   });
 
-  app.delete('/api/watchlist/:id', async (req) => {
+  app.delete('/api/watchlist/:id', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the localhost host can remove watchlist entries.' });
+    }
     const { id } = req.params as { id: string };
     return { removed: catalogManager.removeWatchlist(decodeURIComponent(id)) };
   });
 
   // --- Torrent Browser & Indexer Providers API ---
 
-  app.get('/api/providers', async () => providerManager.listProviders());
+  app.get('/api/providers', async (req) => {
+    const local = isLocalHostRequest(req.ip, req.headers);
+    return providerManager.listProviders().map((p) => (local ? p : { ...p, url: undefined }));
+  });
 
   app.post('/api/providers', async (req, reply) => {
     if (!isLocalHostRequest(req.ip, req.headers)) {
@@ -282,7 +392,12 @@ async function main() {
     return { removed: providerManager.removeProvider(id) };
   });
 
-  app.get('/api/providers/bridge-status', async () => providerManager.detectLocalBridgeApps());
+  app.get('/api/providers/bridge-status', async (req) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return { prowlarrRunning: false, jackettRunning: false };
+    }
+    return providerManager.detectLocalBridgeApps();
+  });
 
   app.post('/api/providers/sync-bridge', async (req, reply) => {
     if (!isLocalHostRequest(req.ip, req.headers)) {
@@ -538,7 +653,13 @@ async function main() {
     });
 
     socket.on('media:set', ({ roomId, media }) => {
-      const res = roomManager.setMedia(socket.id, roomId, media);
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
+      if (!isSafeStreamOrSubUrl(media?.streamUrl)) {
+        socket.emit('room:error', 'Invalid stream URL scheme.');
+        return;
+      }
+      const sanitizedMedia = { ...media, filePath: undefined };
+      const res = roomManager.setMedia(socket.id, roomId, sanitizedMedia);
       if (res.error) {
         socket.emit('room:error', res.error);
         return;
@@ -557,7 +678,13 @@ async function main() {
     });
 
     socket.on('media:queue:add', ({ roomId, media }) => {
-      const res = roomManager.addToQueue(socket.id, roomId, media);
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
+      if (!isSafeStreamOrSubUrl(media?.streamUrl)) {
+        socket.emit('room:error', 'Invalid stream URL scheme.');
+        return;
+      }
+      const sanitizedMedia = { ...media, filePath: undefined };
+      const res = roomManager.addToQueue(socket.id, roomId, sanitizedMedia);
       if (res.error) {
         socket.emit('room:error', res.error);
         return;
@@ -573,6 +700,7 @@ async function main() {
     });
 
     socket.on('media:queue:remove', ({ roomId, mediaId }) => {
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const res = roomManager.removeFromQueue(socket.id, roomId, mediaId);
       if (res.queue !== undefined) {
         io.to(roomId).emit('media:updated', {
@@ -583,6 +711,7 @@ async function main() {
     });
 
     socket.on('media:queue:next', ({ roomId }) => {
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const res = roomManager.playNextInQueue(socket.id, roomId);
       if (res.queue !== undefined) {
         io.to(roomId).emit('media:updated', {
@@ -600,6 +729,11 @@ async function main() {
     });
 
     socket.on('media:subtitle:add', ({ roomId, subtitle }) => {
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
+      if (!isSafeStreamOrSubUrl(subtitle?.url)) {
+        socket.emit('room:error', 'Invalid subtitle URL.');
+        return;
+      }
       const res = roomManager.addSubtitle(socket.id, roomId, subtitle);
       if (res.currentMedia !== undefined) {
         io.to(roomId).emit('media:updated', {
@@ -610,6 +744,7 @@ async function main() {
     });
 
     socket.on('chat:send', ({ roomId, text, videoTimeSec }) => {
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const msg = roomManager.addChatMessage(socket.id, roomId, text, videoTimeSec);
       if (msg) {
         io.to(roomId).emit('chat:message', msg);
@@ -617,6 +752,7 @@ async function main() {
     });
 
     socket.on('reaction:send', ({ roomId, emoji }) => {
+      if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const reaction = roomManager.createReaction(socket.id, roomId, emoji);
       if (reaction) {
         io.to(roomId).emit('reaction:burst', reaction);
@@ -624,6 +760,7 @@ async function main() {
     });
 
     socket.on('call:state', (state) => {
+      if (roomManager.getRoomIdForSocket(socket.id) !== state.roomId) return;
       const res = roomManager.updateCallState(socket.id, state);
       if (res.members) {
         io.to(state.roomId).emit('room:members', res.members);
@@ -634,16 +771,26 @@ async function main() {
       }
     });
 
-    // WebRTC P2P Mesh Signaling
+    // WebRTC P2P Mesh Signaling (strictly isolated to peers in the exact same room!)
+    const isSameRoomPeer = (targetPeerId: string): boolean => {
+      if (!targetPeerId || targetPeerId === socket.id) return false;
+      const myRoom = roomManager.getRoomIdForSocket(socket.id);
+      const targetRoom = roomManager.getRoomIdForSocket(targetPeerId);
+      return Boolean(myRoom && myRoom === targetRoom);
+    };
+
     socket.on('webrtc:offer', ({ targetPeerId, sdp }) => {
+      if (!isSameRoomPeer(targetPeerId)) return;
       io.to(targetPeerId).emit('webrtc:offer', { fromPeerId: socket.id, sdp });
     });
 
     socket.on('webrtc:answer', ({ targetPeerId, sdp }) => {
+      if (!isSameRoomPeer(targetPeerId)) return;
       io.to(targetPeerId).emit('webrtc:answer', { fromPeerId: socket.id, sdp });
     });
 
     socket.on('webrtc:ice', ({ targetPeerId, candidate }) => {
+      if (!isSameRoomPeer(targetPeerId)) return;
       io.to(targetPeerId).emit('webrtc:ice', { fromPeerId: socket.id, candidate });
     });
 

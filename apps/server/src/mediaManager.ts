@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { MediaItem, SubtitleTrack } from '@wlauncher/shared';
 
@@ -197,7 +200,11 @@ export class MediaManager {
     }
   }
 
-  serveEmbeddedSubtitle(reply: FastifyReply, mediaId: string, streamIndex: number): void {
+  async serveEmbeddedSubtitle(reply: FastifyReply, mediaId: string, streamIndex: number): Promise<void> {
+    if (!Number.isInteger(streamIndex) || streamIndex < 0 || streamIndex > 64) {
+      reply.code(400).send({ error: 'Invalid subtitle stream index' });
+      return;
+    }
     const entry = this.files.get(mediaId);
     if (!entry || !fs.existsSync(entry.filePath) || !this.ffmpegPath) {
       reply.code(404).send({ error: 'Embedded subtitle unavailable' });
@@ -211,19 +218,25 @@ export class MediaManager {
       return;
     }
 
-    const res = spawnSync(
-      this.ffmpegPath,
-      ['-v', 'error', '-i', entry.filePath, '-map', `0:${streamIndex}`, '-f', 'webvtt', 'pipe:1'],
-      { encoding: 'utf-8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 15000 }
-    );
-
-    if (res.status !== 0 || !res.stdout) {
+    try {
+      const { stdout } = await execFileAsync(
+        this.ffmpegPath,
+        ['-v', 'error', '-i', entry.filePath, '-map', `0:${streamIndex}`, '-f', 'webvtt', 'pipe:1'],
+        { encoding: 'utf-8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 15000 }
+      );
+      if (!stdout) {
+        reply.code(500).send({ error: 'Failed to extract embedded subtitle track' });
+        return;
+      }
+      if (this.embeddedSubCache.size >= 40) {
+        const oldestKey = this.embeddedSubCache.keys().next().value;
+        if (oldestKey) this.embeddedSubCache.delete(oldestKey);
+      }
+      this.embeddedSubCache.set(cacheKey, stdout);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(stdout);
+    } catch {
       reply.code(500).send({ error: 'Failed to extract embedded subtitle track' });
-      return;
     }
-
-    this.embeddedSubCache.set(cacheKey, res.stdout);
-    reply.header('Content-Type', 'text/vtt; charset=utf-8').send(res.stdout);
   }
 
   listDirectory(requestedDir?: string): { currentDir: string; parentDir: string | null; entries: DirectoryEntry[] } {

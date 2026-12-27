@@ -690,11 +690,11 @@ export function TorrentsPanel({
                           {item.seeders !== undefined && (
                             <span className="text-emerald-400 font-medium">▲ {item.seeders} seeds</span>
                           )}
-                          {item.infoUrl && (
+                          {item.infoUrl && /^https?:\/\//i.test(item.infoUrl) && (
                             <a
                               href={item.infoUrl}
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               className="text-slate-400 hover:text-white inline-flex items-center gap-0.5"
                             >
                               Info <ExternalLink className="w-2.5 h-2.5" />

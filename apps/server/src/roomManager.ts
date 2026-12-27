@@ -120,6 +120,9 @@ export class RoomManager {
   }
 
   createRoom(req: CreateRoomRequest): { ok: boolean; room?: RoomSummary; error?: string } {
+    if (this.rooms.size >= 20) {
+      return { ok: false, error: 'Room limit reached (max 20 rooms).' };
+    }
     const name = req.name?.trim();
     if (!name || name.length < 2) {
       return { ok: false, error: 'Room name must be at least 2 characters.' };

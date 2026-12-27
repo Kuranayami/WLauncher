@@ -360,26 +360,28 @@ export function SyncedPlayer({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Keyboard shortcuts (Space, Left/Right, F) when not typing in an input
+  // Keyboard shortcuts (Space, Left/Right, F) using stable ref so listener attaches once
+  const keyActionsRef = useRef({ togglePlay: () => {}, seekBy: (_d: number) => {}, toggleFullscreen: () => {}, hasMedia: false });
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (!media) return;
+      if (!keyActionsRef.current.hasMedia) return;
       if (e.code === 'Space') {
         e.preventDefault();
-        togglePlay();
+        keyActionsRef.current.togglePlay();
       } else if (e.code === 'ArrowRight') {
-        seekBy(5);
+        keyActionsRef.current.seekBy(5);
       } else if (e.code === 'ArrowLeft') {
-        seekBy(-5);
+        keyActionsRef.current.seekBy(-5);
       } else if (e.key.toLowerCase() === 'f') {
-        toggleFullscreen();
+        keyActionsRef.current.toggleFullscreen();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, []);
 
   const bumpControls = () => {
     setShowControls(true);
@@ -424,6 +426,8 @@ export function SyncedPlayer({
       void containerRef.current.requestFullscreen();
     }
   };
+
+  keyActionsRef.current = { togglePlay, seekBy, toggleFullscreen, hasMedia: Boolean(media) };
 
   const handleUploadSubtitle = async (file: File) => {
     const form = new FormData();

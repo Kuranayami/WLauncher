@@ -1,11 +1,18 @@
 # Security Policy
 
-## Localhost Host Model
+## Localhost Host Protection Model
 
-WLauncher is designed as a **self-hosted, localhost-first** watch-together application:
-- Filesystem browsing (`/api/host/browse`), local file registration, host configuration, provider management, and tunnel controls are strictly restricted to loopback (`127.0.0.1` / `::1`) requests without proxy forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`).
-- Remote friends joining through a public Cloudflare Tunnel or LAN link can only access room state, synced playback streams registered by the host, chat, and WebRTC signaling.
-- Room passcodes and host-only playback control toggles are built into the **Share Link** modal.
+WLauncher is built as a **self-hosted, localhost-first** watch-together application designed to be safely shared with friends over Cloudflare Quick Tunnels or LAN:
+
+- **Strict Loopback + Anti-CSRF + Anti-DNS-Rebinding Host Guard:** All privileged host routes (`/api/host/*`, `/api/media/upload`, `/api/tunnel/start|stop|custom`, `/api/providers` mutations, `/api/torrents/add|add-batch|DELETE`, and watchlist writes) verify:
+  1. Direct loopback client IP (`127.0.0.1` / `::1`)
+  2. Absence of reverse-proxy/tunnel headers (`CF-Connecting-IP`, `CF-Ray`, `CF-Visitor`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`, `Via`, `True-Client-IP`)
+  3. Loopback `Host` header (`localhost`, `127.0.0.1`, `[::1]`) to prevent DNS rebinding
+  4. Loopback/Tauri `Origin` header and non-`cross-site` `Sec-Fetch-Site` to block cross-tab browser CSRF
+- **Zero Host Path Leakage:** Local Windows paths (`filePath`, `downloadDir`) and internal indexer URLs are stripped/redacted from all responses sent to remote visitors and room broadcasts.
+- **Upload & URL Validation:** Video uploads are host-only with strict video extension allowlists; subtitle uploads are capped at 5 MB and restricted to `.vtt`, `.srt`, `.ass`, and `.ssa`; media/subtitle/external links reject `javascript:`, `file:`, and `data:` URL schemes.
+- **Room & WebRTC Isolation:** All Socket.IO room commands and WebRTC signaling (`webrtc:offer`, `webrtc:answer`, `webrtc:ice`) verify that sender and recipient belong to the exact same room.
+- **HTTP Security Headers:** All responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, and `Referrer-Policy: no-referrer`.
 
 ## Reporting a Vulnerability
 
