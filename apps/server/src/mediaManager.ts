@@ -1,0 +1,526 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import type { MediaItem, SubtitleTrack } from '@wlauncher/shared';
+
+export interface RegisteredFile {
+  id: string;
+  filePath: string;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  ext: string;
+}
+
+export interface RegisteredSubtitle {
+  id: string;
+  filePath: string;
+  label: string;
+  format: 'vtt' | 'srt' | 'ass';
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  isDirectory: boolean;
+  sizeBytes?: number;
+  kind?: 'video' | 'subtitle' | 'other';
+}
+
+const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.ts', '.ogv']);
+const SUB_EXTS = new Set(['.vtt', '.srt', '.ass', '.ssa']);
+
+const MIME_MAP: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+  '.ts': 'video/mp2t',
+  '.ogv': 'video/ogg',
+};
+
+export const SAMPLE_MEDIA: MediaItem[] = [
+  {
+    id: 'sample-sintel',
+    title: 'Sintel (Open Movie Sample)',
+    subtitle: 'Blender Foundation · 1080p MP4 — Instant Sync Test',
+    sourceType: 'sample',
+    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
+    mimeType: 'video/mp4',
+    subtitles: [],
+    addedBy: 'WLauncher',
+    addedAt: Date.now(),
+  },
+  {
+    id: 'sample-elephants',
+    title: 'Tears of Steel (Sci-Fi Short)',
+    subtitle: 'Blender Foundation · MP4 — Instant Sync Test',
+    sourceType: 'sample',
+    streamUrl: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
+    mimeType: 'video/mp4',
+    subtitles: [],
+    addedBy: 'WLauncher',
+    addedAt: Date.now(),
+  },
+];
+
+export function detectFfmpeg(): string | null {
+  const check = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', windowsHide: true });
+  if (check.status === 0) return 'ffmpeg';
+  return null;
+}
+
+export function detectFfprobe(): string | null {
+  const check = spawnSync('ffprobe', ['-version'], { stdio: 'ignore', windowsHide: true });
+  if (check.status === 0) return 'ffprobe';
+  return null;
+}
+
+const TEXT_SUB_CODECS = new Set(['ass', 'ssa', 'subrip', 'srt', 'webvtt', 'mov_text']);
+
+export function srtToVtt(srtText: string): string {
+  const normalized = srtText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const converted = normalized.replace(
+    /(\d{2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}),(\d{3})/g,
+    '$1.$2 --> $3.$4'
+  );
+  return `WEBVTT\n\n${converted}\n`;
+}
+
+function assTimeToVtt(assTime: string): string {
+  // h:mm:ss.cc -> hh:mm:ss.ccc
+  const m = assTime.trim().match(/^(\d+):(\d{2}):(\d{2})\.(\d{2})$/);
+  if (!m) return '00:00:00.000';
+  const hh = m[1].padStart(2, '0');
+  const mm = m[2];
+  const ss = m[3];
+  const ms = String(Number(m[4]) * 10).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+export function assToVtt(assText: string): string {
+  const lines = assText.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const cues: string[] = ['WEBVTT', ''];
+
+  for (const line of lines) {
+    if (!line.startsWith('Dialogue:')) continue;
+    // Standard ASS Dialogue has 9 commas before Text:
+    // Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    const body = line.slice('Dialogue:'.length);
+    const parts = body.split(',');
+    if (parts.length < 10) continue;
+    const start = assTimeToVtt(parts[1]);
+    const end = assTimeToVtt(parts[2]);
+    const rawText = parts.slice(9).join(',');
+    const cleanText = rawText
+      .replace(/\{[^}]*\}/g, '') // strip override tags like {\pos(x,y)}
+      .replace(/\\N/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\h/g, ' ')
+      .trim();
+    if (!cleanText) continue;
+    cues.push(`${start} --> ${end}`);
+    cues.push(cleanText);
+    cues.push('');
+  }
+
+  return cues.join('\n');
+}
+
+export class MediaManager {
+  private files = new Map<string, RegisteredFile>();
+  private subtitles = new Map<string, RegisteredSubtitle>();
+  private embeddedSubCache = new Map<string, string>();
+  public readonly uploadDir: string;
+  public readonly ffmpegPath: string | null;
+  public readonly ffprobePath: string | null;
+
+  constructor(dataDir: string) {
+    this.uploadDir = path.join(dataDir, 'uploads');
+    fs.mkdirSync(this.uploadDir, { recursive: true });
+    this.ffmpegPath = detectFfmpeg();
+    this.ffprobePath = detectFfprobe();
+  }
+
+  private probeEmbeddedSubtitles(mediaId: string, filePath: string): SubtitleTrack[] {
+    if (!this.ffprobePath || !this.ffmpegPath) return [];
+    const res = spawnSync(
+      this.ffprobePath,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        's',
+        '-show_entries',
+        'stream=index,codec_name:stream_tags=language,title',
+        '-of',
+        'json',
+        filePath,
+      ],
+      { encoding: 'utf-8', windowsHide: true, timeout: 6000 }
+    );
+    if (res.status !== 0 || !res.stdout) return [];
+
+    try {
+      const parsed = JSON.parse(res.stdout) as {
+        streams?: Array<{
+          index: number;
+          codec_name?: string;
+          tags?: { language?: string; title?: string };
+        }>;
+      };
+      const tracks: SubtitleTrack[] = [];
+      for (const stream of parsed.streams ?? []) {
+        const codec = (stream.codec_name || '').toLowerCase();
+        if (!TEXT_SUB_CODECS.has(codec)) continue;
+        const lang = stream.tags?.language?.toUpperCase();
+        const title = stream.tags?.title;
+        const label = [title || 'Embedded Sub', lang ? `(${lang})` : '', codec === 'ass' ? '[ASS]' : '']
+          .filter(Boolean)
+          .join(' ');
+        tracks.push({
+          id: `emb-${mediaId}-${stream.index}`,
+          label,
+          language: stream.tags?.language,
+          format: codec === 'ass' || codec === 'ssa' ? 'ass' : codec === 'webvtt' ? 'vtt' : 'srt',
+          url: `/api/media/${mediaId}/embedded-sub/${stream.index}`,
+        });
+      }
+      return tracks;
+    } catch {
+      return [];
+    }
+  }
+
+  serveEmbeddedSubtitle(reply: FastifyReply, mediaId: string, streamIndex: number): void {
+    const entry = this.files.get(mediaId);
+    if (!entry || !fs.existsSync(entry.filePath) || !this.ffmpegPath) {
+      reply.code(404).send({ error: 'Embedded subtitle unavailable' });
+      return;
+    }
+
+    const cacheKey = `${mediaId}:${streamIndex}`;
+    const cached = this.embeddedSubCache.get(cacheKey);
+    if (cached) {
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(cached);
+      return;
+    }
+
+    const res = spawnSync(
+      this.ffmpegPath,
+      ['-v', 'error', '-i', entry.filePath, '-map', `0:${streamIndex}`, '-f', 'webvtt', 'pipe:1'],
+      { encoding: 'utf-8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 15000 }
+    );
+
+    if (res.status !== 0 || !res.stdout) {
+      reply.code(500).send({ error: 'Failed to extract embedded subtitle track' });
+      return;
+    }
+
+    this.embeddedSubCache.set(cacheKey, res.stdout);
+    reply.header('Content-Type', 'text/vtt; charset=utf-8').send(res.stdout);
+  }
+
+  listDirectory(requestedDir?: string): { currentDir: string; parentDir: string | null; entries: DirectoryEntry[] } {
+    let targetDir = requestedDir?.trim();
+    if (!targetDir) {
+      const videosDir = path.join(os.homedir(), 'Videos');
+      targetDir = fs.existsSync(videosDir) ? videosDir : os.homedir();
+    }
+
+    const resolved = path.resolve(targetDir);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Directory does not exist: ${resolved}`);
+    }
+
+    const rawEntries = fs.readdirSync(resolved, { withFileTypes: true });
+    const entries: DirectoryEntry[] = [];
+
+    for (const dirent of rawEntries) {
+      if (dirent.name.startsWith('.')) continue;
+      const fullPath = path.join(resolved, dirent.name);
+      if (dirent.isDirectory()) {
+        entries.push({ name: dirent.name, path: fullPath, isDirectory: true });
+        continue;
+      }
+      const ext = path.extname(dirent.name).toLowerCase();
+      if (!VIDEO_EXTS.has(ext) && !SUB_EXTS.has(ext)) continue;
+      let sizeBytes: number | undefined;
+      try {
+        sizeBytes = fs.statSync(fullPath).size;
+      } catch {
+        continue;
+      }
+      entries.push({
+        name: dirent.name,
+        path: fullPath,
+        isDirectory: false,
+        sizeBytes,
+        kind: VIDEO_EXTS.has(ext) ? 'video' : 'subtitle',
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+
+    const parent = path.dirname(resolved);
+    return {
+      currentDir: resolved,
+      parentDir: parent !== resolved ? parent : null,
+      entries,
+    };
+  }
+
+  registerLocalVideo(filePath: string, addedBy: string = 'Host'): MediaItem {
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`File not found: ${resolved}`);
+    }
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) {
+      throw new Error('Selected path is not a file.');
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    const id = crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 12);
+    const title = path.basename(resolved, ext);
+    const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
+
+    this.files.set(id, {
+      id,
+      filePath: resolved,
+      title,
+      mimeType,
+      sizeBytes: stat.size,
+      ext,
+    });
+
+    // Auto-discover sidecar subtitles matching the video basename in the same folder
+    const subtitles: SubtitleTrack[] = [];
+    const dir = path.dirname(resolved);
+    try {
+      const siblings = fs.readdirSync(dir);
+      for (const sibling of siblings) {
+        const sibExt = path.extname(sibling).toLowerCase();
+        if (!SUB_EXTS.has(sibExt)) continue;
+        if (sibling.toLowerCase().startsWith(title.toLowerCase())) {
+          const track = this.registerLocalSubtitle(path.join(dir, sibling));
+          subtitles.push(track);
+        }
+      }
+    } catch {
+      // Ignore folder read failures
+    }
+
+    // Also probe embedded MKV/MP4 subtitle streams via ffprobe!
+    const embedded = this.probeEmbeddedSubtitles(id, resolved);
+    subtitles.push(...embedded);
+
+    const needsRemux = ext === '.mkv' || ext === '.avi' || ext === '.ts';
+    const streamUrl =
+      needsRemux && this.ffmpegPath
+        ? `/api/media/${id}/stream?mode=remux`
+        : `/api/media/${id}/stream`;
+
+    return {
+      id,
+      title,
+      subtitle: `${ext.replace('.', '').toUpperCase()} · ${(stat.size / (1024 * 1024)).toFixed(1)} MB`,
+      sourceType: 'local',
+      streamUrl,
+      filePath: resolved,
+      mimeType: needsRemux && this.ffmpegPath ? 'video/mp4' : mimeType,
+      subtitles,
+      addedBy,
+      addedAt: Date.now(),
+    };
+  }
+
+  registerLocalSubtitle(filePath: string, customLabel?: string): SubtitleTrack {
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`Subtitle file not found: ${resolved}`);
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const format: 'vtt' | 'srt' | 'ass' = ext === '.vtt' ? 'vtt' : ext === '.srt' ? 'srt' : 'ass';
+    const id = crypto.createHash('sha1').update(`sub:${resolved}`).digest('hex').slice(0, 12);
+    const label = customLabel || path.basename(resolved);
+
+    this.subtitles.set(id, { id, filePath: resolved, label, format });
+
+    return {
+      id,
+      label,
+      format,
+      url: `/api/subtitles/${id}?format=vtt`,
+    };
+  }
+
+  getRegisteredFile(id: string): RegisteredFile | undefined {
+    return this.files.get(id);
+  }
+
+  getRegisteredSubtitle(id: string): RegisteredSubtitle | undefined {
+    return this.subtitles.get(id);
+  }
+
+  listRegisteredMedia(): RegisteredFile[] {
+    return Array.from(this.files.values());
+  }
+
+  streamMedia(req: FastifyRequest, reply: FastifyReply, id: string): void {
+    const entry = this.files.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      reply.code(404).send({ error: 'Media not found' });
+      return;
+    }
+
+    const query = req.query as { mode?: string; start?: string };
+    const mode = query.mode;
+
+    if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
+      const startSec = Math.max(0, Number(query.start ?? 0) || 0);
+      const args: string[] = [];
+      if (startSec > 0) {
+        args.push('-ss', String(startSec));
+      }
+      args.push('-i', entry.filePath);
+
+      if (mode === 'remux') {
+        args.push(
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-ac',
+          '2',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          'pipe:1'
+        );
+      } else {
+        args.push(
+          '-vf',
+          'scale=-2:min(720\\,ih)',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '23',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-ac',
+          '2',
+          '-movflags',
+          'frag_keyframe+empty_moov+default_base_moof',
+          '-f',
+          'mp4',
+          'pipe:1'
+        );
+      }
+
+      const ff = spawn(this.ffmpegPath, args, { windowsHide: true });
+      reply.hijack();
+      reply.raw.writeHead(200, {
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      });
+
+      ff.stdout.pipe(reply.raw);
+      ff.stderr.resume();
+
+      const cleanup = () => {
+        if (!ff.killed) {
+          ff.kill('SIGKILL');
+        }
+      };
+      req.raw.on('close', cleanup);
+      reply.raw.on('close', cleanup);
+      return;
+    }
+
+    // Standard HTTP Range byte streaming (works natively with seeking)
+    const stat = fs.statSync(entry.filePath);
+    const fileSize = stat.size;
+    const range = req.headers.range;
+
+    reply.hijack();
+
+    if (range) {
+      const match = range.match(/bytes=(\d*)-(\d*)/);
+      const start = match && match[1] ? parseInt(match[1], 10) : 0;
+      const end =
+        match && match[2]
+          ? Math.min(parseInt(match[2], 10), fileSize - 1)
+          : Math.min(start + 4 * 1024 * 1024 - 1, fileSize - 1);
+
+      if (start >= fileSize || end < start) {
+        reply.raw.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+        reply.raw.end();
+        return;
+      }
+
+      const chunkSize = end - start + 1;
+      reply.raw.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunkSize,
+        'Content-Type': entry.mimeType,
+        'Access-Control-Allow-Origin': '*',
+      });
+
+      const stream = fs.createReadStream(entry.filePath, { start, end });
+      stream.pipe(reply.raw);
+      req.raw.on('close', () => stream.destroy());
+    } else {
+      reply.raw.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': entry.mimeType,
+        'Access-Control-Allow-Origin': '*',
+      });
+      const stream = fs.createReadStream(entry.filePath);
+      stream.pipe(reply.raw);
+      req.raw.on('close', () => stream.destroy());
+    }
+  }
+
+  serveSubtitle(req: FastifyRequest, reply: FastifyReply, id: string): void {
+    const sub = this.subtitles.get(id);
+    if (!sub || !fs.existsSync(sub.filePath)) {
+      reply.code(404).send({ error: 'Subtitle not found' });
+      return;
+    }
+
+    const query = req.query as { format?: string };
+    const raw = fs.readFileSync(sub.filePath, 'utf-8');
+
+    if (query.format === 'vtt') {
+      let vtt = raw;
+      if (sub.format === 'srt') vtt = srtToVtt(raw);
+      else if (sub.format === 'ass') vtt = assToVtt(raw);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(vtt);
+      return;
+    }
+
+    const contentType = sub.format === 'vtt' ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8';
+    reply.header('Content-Type', contentType).send(raw);
+  }
+}

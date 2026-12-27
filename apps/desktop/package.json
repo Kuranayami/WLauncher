@@ -1,0 +1,15 @@
+{
+  "name": "@wlauncher/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "prepare:bundle": "node scripts/prepare-bundle.mjs",
+    "dev": "tauri dev",
+    "build": "npm run prepare:bundle && tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.4.0"
+  }
+}

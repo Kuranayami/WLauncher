@@ -1,0 +1,511 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Film,
+  Globe,
+  Lock,
+  Palette,
+  Plus,
+  QrCode,
+  Radio,
+  Sparkles,
+  Tv,
+  Users,
+  Video,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type { RoomSummary, ServerInfo } from '@wlauncher/shared';
+import type { UserProfile } from '../hooks/useRoom';
+import { getRecentHostUrls, isCapacitorNative, parseHostInviteInput } from '../lib/socket';
+
+const AVATAR_COLORS = [
+  '#7c3aed',
+  '#ec4899',
+  '#06b6d4',
+  '#10b981',
+  '#f59e0b',
+  '#ef4444',
+  '#3b82f6',
+  '#a855f7',
+];
+
+interface JoinScreenProps {
+  connected: boolean;
+  serverUrl: string;
+  serverInfo: ServerInfo | null;
+  rooms: RoomSummary[];
+  initialRoomId?: string;
+  initialProfile: UserProfile;
+  onChangeServerUrl: (url: string) => void;
+  onJoinRoom: (roomId: string, profile: UserProfile, passcode?: string) => Promise<{ ok: boolean; error?: string }>;
+  onCreateRoom: (name: string, description?: string, passcode?: string) => Promise<{ ok: boolean; room?: RoomSummary; error?: string }>;
+  onOpenThemePicker?: () => void;
+}
+
+export function JoinScreen({
+  connected,
+  serverUrl,
+  serverInfo,
+  rooms,
+  initialRoomId,
+  initialProfile,
+  onChangeServerUrl,
+  onJoinRoom,
+  onCreateRoom,
+  onOpenThemePicker,
+}: JoinScreenProps) {
+  const [name, setName] = useState(initialProfile.name);
+  const [avatarColor, setAvatarColor] = useState(initialProfile.avatarColor);
+  const [selectedRoomId, setSelectedRoomId] = useState(initialRoomId || 'anime-theater');
+  const [passcode, setPasscode] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [showCreate, setShowCreate] = useState(false);
+  const [newRoomName, setNewRoomName] = useState('');
+  const [newRoomDesc, setNewRoomDesc] = useState('');
+  const [newRoomPass, setNewRoomPass] = useState('');
+
+  const isNativeAndroid = isCapacitorNative();
+  const [showServerInput, setShowServerInput] = useState(isNativeAndroid && !serverUrl);
+  const [draftServerUrl, setDraftServerUrl] = useState(serverUrl);
+  const [recentHosts, setRecentHosts] = useState<string[]>(() => getRecentHostUrls());
+  const [scanningQr, setScanningQr] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const qrVideoRef = useRef<HTMLVideoElement | null>(null);
+  const qrStreamRef = useRef<MediaStream | null>(null);
+
+  const stopQrScanner = () => {
+    if (qrStreamRef.current) {
+      qrStreamRef.current.getTracks().forEach((t) => t.stop());
+      qrStreamRef.current = null;
+    }
+    setScanningQr(false);
+  };
+
+  useEffect(() => {
+    return () => stopQrScanner();
+  }, []);
+
+  const applyInviteLink = (rawInput: string) => {
+    const parsed = parseHostInviteInput(rawInput);
+    if (parsed.roomId) {
+      setSelectedRoomId(parsed.roomId);
+    }
+    onChangeServerUrl(parsed.serverUrl);
+    setDraftServerUrl(parsed.serverUrl);
+    setRecentHosts(getRecentHostUrls());
+    setShowServerInput(false);
+  };
+
+  const startQrScanner = async () => {
+    setQrError(null);
+    const DetectorCtor = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => { detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>> } }).BarcodeDetector;
+    if (!DetectorCtor || !navigator.mediaDevices?.getUserMedia) {
+      setQrError('In-app QR scanning is supported on Android Chrome/WebView. Paste the invite link below instead.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+        audio: false,
+      });
+      qrStreamRef.current = stream;
+      setScanningQr(true);
+      const detector = new DetectorCtor({ formats: ['qr_code'] });
+
+      setTimeout(() => {
+        if (qrVideoRef.current) {
+          qrVideoRef.current.srcObject = stream;
+          void qrVideoRef.current.play();
+        }
+      }, 60);
+
+      const scanLoop = async () => {
+        if (!qrStreamRef.current) return;
+        const vid = qrVideoRef.current;
+        if (vid && vid.readyState >= 2) {
+          try {
+            const codes = await detector.detect(vid);
+            const value = codes[0]?.rawValue;
+            if (value) {
+              stopQrScanner();
+              applyInviteLink(value);
+              return;
+            }
+          } catch {
+            // keep scanning
+          }
+        }
+        if (qrStreamRef.current) {
+          window.setTimeout(() => void scanLoop(), 300);
+        }
+      };
+      void scanLoop();
+    } catch {
+      setQrError('Camera permission denied. Paste the host link manually below.');
+    }
+  };
+
+  const selectedRoom = rooms.find((r) => r.id === selectedRoomId) || rooms[0];
+
+  const handleJoin = async (roomIdToJoin?: string) => {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setError('Enter a display name first.');
+      return;
+    }
+    const targetId = roomIdToJoin || selectedRoom?.id || selectedRoomId;
+    setError(null);
+    setJoining(true);
+    const res = await onJoinRoom(targetId, { name: cleanName, avatarColor }, passcode);
+    setJoining(false);
+    if (!res.ok) {
+      setError(res.error || 'Could not join room.');
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRoomName.trim()) return;
+    setError(null);
+    const res = await onCreateRoom(newRoomName, newRoomDesc, newRoomPass);
+    if (!res.ok || !res.room) {
+      setError(res.error || 'Failed to create room.');
+      return;
+    }
+    setSelectedRoomId(res.room.id);
+    setPasscode(newRoomPass);
+    setShowCreate(false);
+    setNewRoomName('');
+    setNewRoomDesc('');
+    setNewRoomPass('');
+    if (name.trim()) {
+      await handleJoin(res.room.id);
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-full wl-bg-ambient flex flex-col items-center justify-center p-4 overflow-y-auto relative">
+      {onOpenThemePicker && (
+        <button
+          type="button"
+          onClick={onOpenThemePicker}
+          className="fixed top-4 right-4 px-3.5 py-2 rounded-xl wl-glass border text-xs font-semibold text-slate-200 hover:text-white flex items-center gap-1.5 shadow-lg cursor-pointer transition"
+        >
+          <Palette className="w-3.5 h-3.5 wl-accent-text" />
+          Theme
+        </button>
+      )}
+      <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        {/* Left Brand & Profile Card */}
+        <div className="lg:col-span-5 wl-glass border rounded-3xl p-6 shadow-2xl flex flex-col justify-between">
+          <div>
+            <div className="flex items-center gap-3 mb-5">
+              <div className="w-12 h-12 rounded-2xl wl-btn-accent flex items-center justify-center">
+                <Tv className="w-6 h-6 text-white" />
+              </div>
+              <div>
+                <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
+                  WLauncher
+                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-400/30">
+                    Host Edition
+                  </span>
+                </h1>
+                <p className="text-xs text-slate-400">Discord + Seanime · Watch Together</p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 text-xs mb-6 px-3 py-2 rounded-xl bg-white/[0.03] border border-white/5">
+              {connected ? (
+                <>
+                  <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span className="text-emerald-300 font-medium">
+                    {serverInfo?.hostIsLocalRequest ? 'Connected to your Localhost Host' : 'Connected to Host Server'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span className="text-amber-300">Connecting to server...</span>
+                </>
+              )}
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">Your Display Name</label>
+                <div className="flex items-center gap-3">
+                  <div
+                    className="w-11 h-11 rounded-full flex items-center justify-center text-white font-bold text-lg shrink-0 shadow-inner border border-white/15"
+                    style={{ backgroundColor: avatarColor }}
+                  >
+                    {(name.trim()[0] || '?').toUpperCase()}
+                  </div>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleJoin();
+                    }}
+                    placeholder="e.g. Gojo, Yuki, Alex..."
+                    maxLength={28}
+                    className="w-full bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none transition"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-400 mb-2">Avatar Color</label>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {AVATAR_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      onClick={() => setAvatarColor(color)}
+                      className={`w-7 h-7 rounded-full transition cursor-pointer ${
+                        avatarColor === color ? 'ring-2 ring-white ring-offset-2 ring-offset-[#121521] scale-110' : 'opacity-75 hover:opacity-100'
+                      }`}
+                      style={{ backgroundColor: color }}
+                      aria-label={`Select color ${color}`}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-6 pt-4 border-t border-white/10 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowServerInput((v) => !v)}
+                className="text-xs text-slate-300 hover:text-white flex items-center gap-1.5 transition cursor-pointer truncate"
+              >
+                <Globe className="w-3.5 h-3.5 wl-accent-text shrink-0" />
+                <span className="truncate">
+                  {serverUrl ? `Host: ${serverUrl}` : 'Connect to a friend’s Host Link / QR'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowServerInput(true);
+                  void startQrScanner();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-semibold text-white flex items-center gap-1 shrink-0 cursor-pointer"
+                title="Scan Host QR Code"
+              >
+                <QrCode className="w-3.5 h-3.5 wl-accent-text" />
+                Scan QR
+              </button>
+            </div>
+
+            {scanningQr && (
+              <div className="relative rounded-xl overflow-hidden border border-white/15 bg-black">
+                <video ref={qrVideoRef} playsInline muted className="w-full h-44 object-cover" />
+                <button
+                  type="button"
+                  onClick={stopQrScanner}
+                  className="absolute top-2 right-2 p-1.5 rounded-full bg-black/75 text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+                <div className="absolute bottom-2 inset-x-2 text-center text-[11px] text-white bg-black/70 rounded-lg py-1 flex items-center justify-center gap-1.5">
+                  <Camera className="w-3.5 h-3.5" />
+                  Point camera at host&apos;s WLauncher QR code
+                </div>
+              </div>
+            )}
+
+            {qrError && <p className="text-[11px] text-amber-300">{qrError}</p>}
+
+            {showServerInput && (
+              <div className="space-y-2">
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={draftServerUrl}
+                    onChange={(e) => setDraftServerUrl(e.target.value)}
+                    placeholder="https://xxxx.trycloudflare.com/?room=..."
+                    className="flex-1 wl-bg-input border rounded-xl px-2.5 py-2 text-xs text-white outline-none focus:border-white/30"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => applyInviteLink(draftServerUrl)}
+                    className="px-3.5 py-2 rounded-xl wl-btn-accent text-xs font-bold cursor-pointer"
+                  >
+                    Connect
+                  </button>
+                </div>
+                {recentHosts.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[10px] text-slate-500">Recent:</span>
+                    {recentHosts.map((host) => (
+                      <button
+                        key={host}
+                        type="button"
+                        onClick={() => applyInviteLink(host)}
+                        className="text-[10px] px-2 py-0.5 rounded-md bg-white/5 hover:bg-white/15 text-slate-300 truncate max-w-44 cursor-pointer"
+                      >
+                        {host.replace(/^https?:\/\//, '')}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Room Selector Card */}
+        <div className="lg:col-span-7 wl-glass border rounded-3xl p-6 shadow-2xl flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-violet-400" />
+                  Watch Rooms
+                </h2>
+                <p className="text-xs text-slate-400">Pick a room to watch in sync & hop into video call</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreate((v) => !v)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 transition cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New Room
+              </button>
+            </div>
+
+            {showCreate && (
+              <form
+                onSubmit={handleCreate}
+                className="mb-4 p-3.5 rounded-xl bg-[#0b0d14] border border-violet-500/30 space-y-2.5"
+              >
+                <input
+                  type="text"
+                  value={newRoomName}
+                  onChange={(e) => setNewRoomName(e.target.value)}
+                  placeholder="Room name (e.g. Friday One Piece Night)"
+                  className="w-full bg-[#121521] border border-white/10 rounded-lg px-3 py-2 text-xs text-white outline-none focus:border-violet-500"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={newRoomDesc}
+                    onChange={(e) => setNewRoomDesc(e.target.value)}
+                    placeholder="Short description (optional)"
+                    className="bg-[#121521] border border-white/10 rounded-lg px-3 py-2 text-xs text-white outline-none focus:border-violet-500"
+                  />
+                  <input
+                    type="password"
+                    value={newRoomPass}
+                    onChange={(e) => setNewRoomPass(e.target.value)}
+                    placeholder="Passcode (optional)"
+                    className="bg-[#121521] border border-white/10 rounded-lg px-3 py-2 text-xs text-white outline-none focus:border-violet-500"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreate(false)}
+                    className="px-3 py-1.5 rounded-lg text-xs text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Create & Join
+                  </button>
+                </div>
+              </form>
+            )}
+
+            <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+              {rooms.map((r) => {
+                const active = (selectedRoom?.id ?? selectedRoomId) === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => setSelectedRoomId(r.id)}
+                    className={`w-full text-left p-3.5 rounded-xl border transition cursor-pointer ${
+                      active
+                        ? 'bg-violet-600/15 border-violet-500/60 shadow-lg shadow-violet-900/20'
+                        : 'bg-[#0d1019] border-white/5 hover:border-white/15 hover:bg-white/[0.03]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Film className={`w-4 h-4 shrink-0 ${active ? 'text-violet-400' : 'text-slate-400'}`} />
+                        <span className="font-semibold text-sm text-white truncate">{r.name}</span>
+                        {r.hasPasscode && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                      </div>
+                      <div className="flex items-center gap-2.5 text-xs text-slate-400 shrink-0">
+                        <span className="flex items-center gap-1">
+                          <Users className="w-3.5 h-3.5" />
+                          {r.memberCount}
+                        </span>
+                        {r.inCallCount > 0 && (
+                          <span className="flex items-center gap-1 text-emerald-400 font-medium">
+                            <Video className="w-3.5 h-3.5" />
+                            {r.inCallCount}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {r.description && <p className="text-xs text-slate-400 mt-1 truncate">{r.description}</p>}
+                    {r.nowPlayingTitle && (
+                      <div className="mt-2 inline-flex items-center gap-1.5 text-[11px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/20 px-2 py-0.5 rounded-md">
+                        <Radio className="w-3 h-3 animate-pulse" />
+                        Now Watching: {r.nowPlayingTitle}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {selectedRoom?.hasPasscode && !serverInfo?.hostIsLocalRequest && (
+              <div className="mt-4">
+                <label className="block text-xs font-medium text-amber-300 mb-1.5">
+                  Room Passcode Required
+                </label>
+                <input
+                  type="password"
+                  value={passcode}
+                  onChange={(e) => setPasscode(e.target.value)}
+                  placeholder="Enter room passcode..."
+                  className="w-full bg-[#0b0d14] border border-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-white outline-none focus:border-amber-400"
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="mt-6">
+            {error && (
+              <div className="mb-3 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200">
+                {error}
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={!connected || joining}
+              onClick={() => void handleJoin()}
+              className="w-full py-3.5 rounded-2xl wl-btn-accent disabled:opacity-50 font-bold text-sm cursor-pointer"
+            >
+              {joining ? 'Joining Room...' : `Enter ${selectedRoom?.name ?? 'Watch Room'}`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

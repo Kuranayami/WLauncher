@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Starting WLauncher...</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        height: 100vh;
+        width: 100vw;
+        background: radial-gradient(ellipse at top, rgba(124, 92, 255, 0.22), transparent 55%), #06080f;
+        color: #f8fafc;
+        font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+        display: flex;
+        flex-direction: column;
+        user-select: none;
+        overflow: hidden;
+      }
+      .titlebar {
+        height: 40px;
+        width: 100%;
+        padding: 0 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: linear-gradient(90deg, #05060b 0%, #2a1d5e 50%, #1d4e6e 100%);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        flex-shrink: 0;
+      }
+      .tb-left { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
+      .tb-badge { width: 22px; height: 22px; border-radius: 6px; background: rgba(255,255,255,0.16); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 900; }
+      .tb-ver { font-size: 11px; font-weight: 500; opacity: 0.75; }
+      .tb-btns { display: flex; gap: 4px; }
+      .tb-btn { width: 30px; height: 26px; border: none; border-radius: 6px; background: transparent; color: rgba(255,255,255,0.85); cursor: pointer; font-size: 13px; }
+      .tb-btn:hover { background: rgba(255,255,255,0.15); color: #fff; }
+      .tb-btn.close:hover { background: rgba(244, 63, 94, 0.85); }
+      .main {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+      }
+      .logo {
+        width: 68px;
+        height: 68px;
+        border-radius: 20px;
+        background: linear-gradient(135deg, #7c3aed, #d946ef, #22d3ee);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 900;
+        font-size: 32px;
+        box-shadow: 0 18px 45px rgba(124, 58, 237, 0.45);
+      }
+      h1 { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+      p { font-size: 13px; color: #94a3b8; }
+      .bar {
+        width: 220px;
+        height: 4px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+      }
+      .bar-fill {
+        width: 45%;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #7c3aed, #22d3ee);
+        animation: slide 1.1s infinite ease-in-out;
+      }
+      @keyframes slide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(300%); }
+      }
+      .error {
+        display: none;
+        max-width: 420px;
+        text-align: center;
+        font-size: 12px;
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.14);
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        padding: 12px 16px;
+        border-radius: 12px;
+      }
+      .btn {
+        margin-top: 8px;
+        padding: 8px 16px;
+        border-radius: 10px;
+        border: none;
+        background: #7c3aed;
+        color: white;
+        font-weight: 600;
+        font-size: 12px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="titlebar" onmousedown="if(event.button===0 && !event.target.closest('button')) window.__TAURI__?.core?.invoke('window_start_dragging')">
+      <div class="tb-left">
+        <div class="tb-badge">W</div>
+        <span>WLauncher</span>
+        <span class="tb-ver">0.1.0</span>
+      </div>
+      <div class="tb-btns">
+        <button class="tb-btn" onclick="window.__TAURI__?.core?.invoke('window_minimize')">—</button>
+        <button class="tb-btn" onclick="window.__TAURI__?.core?.invoke('window_toggle_maximize')">□</button>
+        <button class="tb-btn close" onclick="window.__TAURI__?.core?.invoke('window_close')">×</button>
+      </div>
+    </div>
+    <div class="main">
+      <div class="logo">W</div>
+      <div style="text-align:center;">
+        <h1>WLauncher</h1>
+        <p id="status">Starting localhost watch-together server...</p>
+      </div>
+      <div class="bar"><div class="bar-fill"></div></div>
+      <div id="errorBox" class="error">
+        <div id="errorMsg">Could not connect to localhost:4000 yet.</div>
+        <button class="btn" onclick="location.reload()">Retry</button>
+      </div>
+    </div>
+
+    <script>
+      const SERVER_URL = 'http://127.0.0.1:4000';
+      let attempts = 0;
+
+      async function pollServer() {
+        attempts++;
+        try {
+          const res = await fetch(SERVER_URL + '/api/info', { cache: 'no-store' });
+          if (res.ok) {
+            document.getElementById('status').textContent = 'Connected! Launching Theater...';
+            window.location.replace(SERVER_URL + '/');
+            return;
+          }
+        } catch {}
+
+        if (attempts < 45) {
+          setTimeout(pollServer, 250);
+        } else {
+          document.getElementById('errorBox').style.display = 'block';
+          document.getElementById('errorMsg').textContent =
+            'Localhost server did not respond on port 4000. Make sure Node.js is installed and run "npm.cmd run build" first.';
+        }
+      }
+
+      pollServer();
+    </script>
+  </body>
+</html>

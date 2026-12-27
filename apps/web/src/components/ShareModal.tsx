@@ -1,0 +1,330 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Globe,
+  Link2,
+  Lock,
+  QrCode,
+  Shield,
+  Smartphone,
+  StopCircle,
+  Wifi,
+  X,
+} from 'lucide-react';
+import type { RoomState, TunnelStatus } from '@wlauncher/shared';
+import { getApiBaseUrl } from '../lib/socket';
+
+interface ShareModalProps {
+  open: boolean;
+  serverUrl: string;
+  isLocalHost: boolean;
+  room: RoomState;
+  isRoomHost: boolean;
+  onClose: () => void;
+  onUpdateSettings: (patch: {
+    hostOnlyControl?: boolean;
+    waitForBuffering?: boolean;
+    passcode?: string | null;
+  }) => void;
+}
+
+export function ShareModal({
+  open,
+  serverUrl,
+  isLocalHost,
+  room,
+  isRoomHost,
+  onClose,
+  onUpdateSettings,
+}: ShareModalProps) {
+  const [status, setStatus] = useState<TunnelStatus | null>(null);
+  const [loadingTunnel, setLoadingTunnel] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [customUrl, setCustomUrl] = useState('');
+  const [passcodeInput, setPasscodeInput] = useState('');
+
+  const base = getApiBaseUrl(serverUrl);
+
+  const fetchStatus = async () => {
+    try {
+      const res = await fetch(`${base}/api/tunnel/status`);
+      if (res.ok) {
+        const data: TunnelStatus = await res.json();
+        setStatus(data);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      void fetchStatus();
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const withRoomQuery = (url: string) => `${url.replace(/\/+$/, '')}/?room=${encodeURIComponent(room.id)}`;
+
+  const copyText = (key: string, text: string) => {
+    void navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1800);
+  };
+
+  const handleStartTunnel = async () => {
+    setLoadingTunnel(true);
+    try {
+      const res = await fetch(`${base}/api/tunnel/start`, { method: 'POST' });
+      const data: TunnelStatus = await res.json();
+      setStatus(data);
+    } finally {
+      setLoadingTunnel(false);
+    }
+  };
+
+  const handleStopTunnel = async () => {
+    setLoadingTunnel(true);
+    try {
+      const res = await fetch(`${base}/api/tunnel/stop`, { method: 'POST' });
+      const data: TunnelStatus = await res.json();
+      setStatus(data);
+    } finally {
+      setLoadingTunnel(false);
+    }
+  };
+
+  const handleSaveCustomUrl = async () => {
+    const res = await fetch(`${base}/api/tunnel/custom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: customUrl.trim() || null }),
+    });
+    if (res.ok) {
+      const data: TunnelStatus = await res.json();
+      setStatus(data);
+    }
+  };
+
+  const primaryInviteLink = status?.publicUrl
+    ? withRoomQuery(status.publicUrl)
+    : status?.lanUrls[0]
+      ? withRoomQuery(status.lanUrls[0])
+      : withRoomQuery(window.location.origin);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="w-full max-w-xl bg-[#121521] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <Link2 className="w-5 h-5 text-cyan-400" />
+            <div>
+              <h3 className="text-sm font-bold text-white">Invite Friends to #{room.name}</h3>
+              <p className="text-[11px] text-slate-400">
+                Share your localhost server link — friends join on Web, Windows 11, or Android
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-5">
+          {/* Public HTTPS Link Section */}
+          <div className="p-4 rounded-xl bg-[#0b0d14] border border-white/10 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-violet-400" />
+                <span className="text-xs font-semibold text-white">Public HTTPS Invite Link (Internet)</span>
+              </div>
+              {isLocalHost && (
+                status?.publicUrl && status.provider === 'cloudflared' ? (
+                  <button
+                    type="button"
+                    disabled={loadingTunnel}
+                    onClick={() => void handleStopTunnel()}
+                    className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <StopCircle className="w-3.5 h-3.5" />
+                    Stop Tunnel
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={loadingTunnel}
+                    onClick={() => void handleStartTunnel()}
+                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                  >
+                    {loadingTunnel ? 'Starting Tunnel...' : 'Start Cloudflare Link'}
+                  </button>
+                )
+              )}
+            </div>
+
+            {status?.publicUrl ? (
+              <div className="flex items-center gap-2 bg-[#121521] border border-emerald-500/30 rounded-lg p-2">
+                <code className="flex-1 text-xs text-emerald-300 truncate">{withRoomQuery(status.publicUrl)}</code>
+                <button
+                  type="button"
+                  onClick={() => copyText('public', withRoomQuery(status.publicUrl!))}
+                  className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedKey === 'public' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'public' ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            ) : (
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Starts a free Cloudflare Quick Tunnel (<code className="text-cyan-300">https://*.trycloudflare.com</code>) pointing to your localhost server so camera & mic work in every friend&apos;s browser.
+              </p>
+            )}
+
+            {status?.error && (
+              <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5 space-y-1.5">
+                <p>{status.error}</p>
+                {!status.cloudflaredInstalled && (
+                  <div className="flex items-center justify-between gap-2 bg-black/40 rounded px-2 py-1.5 font-mono text-[11px]">
+                    <span className="text-cyan-300">winget install Cloudflare.cloudflared</span>
+                    <button
+                      type="button"
+                      onClick={() => copyText('winget', 'winget install Cloudflare.cloudflared')}
+                      className="text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      {copiedKey === 'winget' ? 'Copied!' : 'Copy'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isLocalHost && (
+              <div className="pt-2 border-t border-white/5 flex items-center gap-2">
+                <input
+                  type="url"
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  placeholder="Or paste custom Tailscale / ngrok URL..."
+                  className="flex-1 bg-[#121521] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-violet-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSaveCustomUrl()}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-slate-200 cursor-pointer"
+                >
+                  Save
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* QR Code + Same-WiFi LAN Links */}
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
+            <div className="sm:col-span-5 bg-[#0b0d14] border border-white/10 rounded-xl p-3 flex flex-col items-center">
+              {status?.qrDataUrl ? (
+                <img src={status.qrDataUrl} alt="Room QR Code" className="w-36 h-36 rounded-lg" />
+              ) : (
+                <div className="w-36 h-36 flex items-center justify-center text-slate-600">
+                  <QrCode className="w-10 h-10" />
+                </div>
+              )}
+              <span className="text-[11px] text-slate-400 mt-2 flex items-center gap-1">
+                <Smartphone className="w-3.5 h-3.5 text-cyan-400" />
+                Scan on Android / Phone
+              </span>
+            </div>
+
+            <div className="sm:col-span-7 space-y-2.5">
+              <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                <Wifi className="w-4 h-4 text-emerald-400" />
+                Same Wi-Fi / LAN Links
+              </div>
+              {(status?.lanUrls.length ? status.lanUrls : [window.location.origin]).map((lan) => {
+                const full = withRoomQuery(lan);
+                return (
+                  <div
+                    key={lan}
+                    className="flex items-center gap-2 bg-[#0b0d14] border border-white/10 rounded-lg p-2"
+                  >
+                    <code className="flex-1 text-[11px] text-slate-300 truncate">{full}</code>
+                    <button
+                      type="button"
+                      onClick={() => copyText(lan, full)}
+                      className="p-1.5 rounded bg-white/10 hover:bg-white/20 text-slate-200 cursor-pointer"
+                    >
+                      {copiedKey === lan ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => copyText('primary', primaryInviteLink)}
+                className="w-full py-2 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-xs font-semibold text-violet-200 cursor-pointer"
+              >
+                {copiedKey === 'primary' ? 'Invite Link Copied!' : 'Copy Active Invite Link'}
+              </button>
+            </div>
+          </div>
+
+          {/* Host Room Safety & Sync Controls */}
+          {isRoomHost && (
+            <div className="p-4 rounded-xl bg-[#0b0d14] border border-white/10 space-y-3">
+              <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <Shield className="w-4 h-4 text-violet-400" />
+                Room Controls (Host Only)
+              </div>
+
+              <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                <span>Host-Only Play / Pause / Seek</span>
+                <input
+                  type="checkbox"
+                  checked={room.hostOnlyControl}
+                  onChange={(e) => onUpdateSettings({ hostOnlyControl: e.target.checked })}
+                  className="accent-violet-500 w-4 h-4"
+                />
+              </label>
+
+              <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                <span>Auto-Pause when a friend buffers</span>
+                <input
+                  type="checkbox"
+                  checked={room.waitForBuffering}
+                  onChange={(e) => onUpdateSettings({ waitForBuffering: e.target.checked })}
+                  className="accent-violet-500 w-4 h-4"
+                />
+              </label>
+
+              <div className="flex items-center gap-2 pt-1">
+                <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <input
+                  type="text"
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  placeholder={room.hasPasscode ? 'Passcode set (enter new or clear)' : 'Set room passcode (optional)'}
+                  className="flex-1 bg-[#121521] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ passcode: passcodeInput.trim() || null });
+                    setPasscodeInput('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-slate-200 cursor-pointer"
+                >
+                  {passcodeInput.trim() ? 'Lock' : 'Unlock'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

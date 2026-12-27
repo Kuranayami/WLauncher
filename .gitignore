@@ -1,0 +1,23 @@
+node_modules/
+dist/
+build/
+.turbo/
+.env
+.env.local
+*.log
+uploads/
+.wlauncher-data/
+
+# Tauri / Rust build artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/resources/
+
+# Android / Gradle build artifacts
+apps/mobile/android/.gradle/
+apps/mobile/android/build/
+apps/mobile/android/app/build/
+apps/mobile/android/local.properties
+apps/mobile/android/app/src/main/assets/public/
+*.apk
+*.aab

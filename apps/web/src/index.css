@@ -1,0 +1,193 @@
+@import "tailwindcss";
+
+:root {
+  --wl-bg-app: #06080f;
+  --wl-bg-rail: #05060b;
+  --wl-bg-panel: #0c0f1a;
+  --wl-bg-elevated: #131828;
+  --wl-bg-input: #080b13;
+  --wl-border: rgba(255, 255, 255, 0.08);
+  --wl-accent: #8b5cf6;
+  --wl-accent-2: #22d3ee;
+  --wl-accent-soft: rgba(139, 92, 246, 0.18);
+  --wl-accent-border: rgba(139, 92, 246, 0.45);
+  --wl-ambient: rgba(124, 58, 237, 0.16);
+  --wl-ambient-2: rgba(34, 211, 238, 0.1);
+}
+
+@layer base {
+  body {
+    background-color: var(--wl-bg-app);
+    color: #f1f5f9;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    transition: background-color 0.25s ease;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--wl-accent-border) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--wl-accent);
+  }
+}
+
+/* Theme-reactive luxury cinema surfaces & accents */
+.wl-bg-app {
+  background-color: var(--wl-bg-app);
+}
+
+.wl-bg-ambient {
+  background:
+    radial-gradient(ellipse 70% 45% at 25% 0%, var(--wl-ambient), transparent 60%),
+    radial-gradient(ellipse 55% 40% at 85% 10%, var(--wl-ambient-2), transparent 55%),
+    var(--wl-bg-app);
+}
+
+.wl-bg-rail {
+  background-color: var(--wl-bg-rail);
+  border-color: var(--wl-border);
+}
+
+.wl-bg-panel {
+  background-color: var(--wl-bg-panel);
+  border-color: var(--wl-border);
+}
+
+.wl-bg-elevated {
+  background-color: var(--wl-bg-elevated);
+  border-color: var(--wl-border);
+}
+
+.wl-bg-input {
+  background-color: var(--wl-bg-input);
+  border-color: var(--wl-border);
+}
+
+.wl-glass {
+  background: color-mix(in srgb, var(--wl-bg-panel) 84%, transparent);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border-color: var(--wl-border);
+}
+
+.wl-btn-accent {
+  background: linear-gradient(135deg, var(--wl-accent), var(--wl-accent-2));
+  color: #ffffff;
+  box-shadow: 0 8px 24px -6px color-mix(in srgb, var(--wl-accent) 55%, transparent);
+  transition: transform 0.15s ease, filter 0.15s ease, box-shadow 0.15s ease;
+}
+
+.wl-btn-accent:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px -6px color-mix(in srgb, var(--wl-accent) 70%, transparent);
+}
+
+.wl-pill-active {
+  background: var(--wl-accent-soft);
+  border-color: var(--wl-accent-border);
+  color: #ffffff;
+}
+
+.wl-accent-text {
+  color: var(--wl-accent-2);
+}
+
+/* Crisp custom range inputs */
+input[type="range"].w-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+input[type="range"].w-slider::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+input[type="range"].w-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 13px;
+  width: 13px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2px solid var(--wl-accent);
+  margin-top: -4px;
+  box-shadow: 0 0 10px var(--wl-accent);
+  transition: transform 0.15s ease;
+}
+
+input[type="range"].w-slider:hover::-webkit-slider-thumb {
+  transform: scale(1.2);
+}
+
+/* Styled anime subtitle cues */
+video::cue {
+  background: rgba(4, 6, 12, 0.8);
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  font-size: 1.15em;
+  line-height: 1.38;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.95);
+}
+
+@keyframes floatUpReaction {
+  0% {
+    opacity: 0;
+    transform: translateY(16px) scale(0.7);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(0px) scale(1.12);
+  }
+  80% {
+    opacity: 1;
+    transform: translateY(-98px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-140px) scale(0.9);
+  }
+}
+
+.animate-float-reaction {
+  animation: floatUpReaction 2.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.03) 25%,
+    var(--wl-accent-soft) 50%,
+    rgba(255, 255, 255, 0.03) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmer 1.6s infinite linear;
+}

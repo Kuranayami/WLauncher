@@ -1,0 +1,337 @@
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
+
+const SERVER_PORT: u16 = 4000;
+const PROWLARR_PORT: u16 = 9696;
+
+struct ServerProcessState {
+    child: Mutex<Option<Child>>,
+}
+
+fn is_port_listening(port: u16) -> bool {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{}", port).parse().unwrap(),
+        Duration::from_millis(250),
+    )
+    .is_ok()
+}
+
+fn is_server_listening() -> bool {
+    is_port_listening(SERVER_PORT)
+}
+
+fn ensure_prowlarr_started() {
+    if is_port_listening(PROWLARR_PORT) {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // 1. Try starting the Windows service if installed (no-op if not installed)
+        let _ = Command::new("sc")
+            .args(["start", "Prowlarr"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+
+        // 2. Also check standard standalone Prowlarr.exe locations if not running as a service
+        let candidates = [
+            PathBuf::from(r"C:\ProgramData\Prowlarr\bin\Prowlarr.exe"),
+            PathBuf::from(r"C:\Program Files\Prowlarr\Prowlarr.exe"),
+        ];
+        for exe in candidates {
+            if exe.exists() && !is_port_listening(PROWLARR_PORT) {
+                let _ = Command::new(&exe)
+                    .arg("/nobrowser")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+                break;
+            }
+        }
+    }
+}
+
+struct ServerLaunchConfig {
+    node_bin: PathBuf,
+    entry_script: PathBuf,
+    work_dir: PathBuf,
+    web_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+}
+
+fn locate_server_launch(app: &tauri::App) -> Option<ServerLaunchConfig> {
+    let app_data_dir = app
+        .path()
+        .app_local_data_dir()
+        .ok()
+        .map(|p| p.join("data"));
+
+    // 1. Check bundled Tauri resources first (works in installed .exe / .msi on ANY Windows 11 PC!)
+    if let Ok(res_dir) = app.path().resource_dir() {
+        for base in [res_dir.join("resources"), res_dir.clone()] {
+            let bundled_entry = base.join("server").join("index.mjs");
+            if bundled_entry.exists() {
+                let bundled_node = base.join(if cfg!(target_os = "windows") { "node.exe" } else { "node" });
+                let node_bin = if bundled_node.exists() {
+                    bundled_node
+                } else {
+                    PathBuf::from("node")
+                };
+                let web_dir = base.join("web");
+                return Some(ServerLaunchConfig {
+                    node_bin,
+                    entry_script: bundled_entry,
+                    work_dir: base,
+                    web_dir: if web_dir.exists() { Some(web_dir) } else { None },
+                    data_dir: app_data_dir,
+                });
+            }
+        }
+    }
+
+    // 2. Fallback: look for repo apps/server/dist/index.js (dev mode)
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(p) = exe_path.parent() {
+            roots.push(p.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+
+    for start in roots {
+        let mut cursor = Some(start);
+        for _ in 0..6 {
+            if let Some(dir) = cursor.clone() {
+                let candidate = dir.join("apps").join("server").join("dist").join("index.js");
+                if candidate.exists() {
+                    return Some(ServerLaunchConfig {
+                        node_bin: PathBuf::from("node"),
+                        entry_script: candidate,
+                        work_dir: dir,
+                        web_dir: None,
+                        data_dir: None,
+                    });
+                }
+                cursor = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+
+    None
+}
+
+fn spawn_localhost_server(app: &tauri::App) -> Option<Child> {
+    if is_server_listening() {
+        return None;
+    }
+
+    let cfg = locate_server_launch(app)?;
+
+    let mut cmd = Command::new(&cfg.node_bin);
+    cmd.arg(&cfg.entry_script)
+        .current_dir(&cfg.work_dir)
+        .env("PORT", SERVER_PORT.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(web_dir) = &cfg.web_dir {
+        cmd.env("WLAUNCHER_WEB_DIR", web_dir);
+    }
+    if let Some(data_dir) = &cfg.data_dir {
+        let _ = std::fs::create_dir_all(data_dir);
+        cmd.env("WLAUNCHER_DATA_DIR", data_dir);
+    }
+
+    // Prevent black terminal console window from flashing on Windows 11
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn().ok()
+}
+
+fn stop_server(state: &ServerProcessState) {
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[tauri::command]
+fn get_server_url() -> String {
+    format!("http://127.0.0.1:{}", SERVER_PORT)
+}
+
+#[tauri::command]
+fn check_server_ready() -> bool {
+    is_server_listening()
+}
+
+#[tauri::command]
+fn window_minimize(window: tauri::WebviewWindow) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: tauri::WebviewWindow) -> bool {
+    if window.is_maximized().unwrap_or(false) {
+        let _ = window.unmaximize();
+        false
+    } else {
+        let _ = window.maximize();
+        true
+    }
+}
+
+#[tauri::command]
+fn window_close(window: tauri::WebviewWindow) {
+    // Hide to Windows 11 system tray so host server stays live for friends
+    let _ = window.hide();
+}
+
+#[tauri::command]
+fn window_start_dragging(window: tauri::WebviewWindow) {
+    let _ = window.start_dragging();
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .manage(ServerProcessState {
+            child: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_server_url,
+            check_server_ready,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            window_start_dragging
+        ])
+        .setup(|app| {
+            // Explicitly enforce frameless window on Windows 11 (custom SKlauncher-style titlebar)
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_decorations(false);
+            }
+
+            // Auto-start WLauncher localhost server & Prowlarr (if installed) silently in the background
+            ensure_prowlarr_started();
+            let spawned = spawn_localhost_server(app);
+            if let Some(child) = spawned {
+                let state = app.state::<ServerProcessState>();
+                if let Ok(mut guard) = state.child.lock() {
+                    *guard = Some(child);
+                };
+            }
+
+            // Build Windows 11 System Tray menu
+            let open_item = MenuItem::with_id(app, "open", "Open WLauncher", true, None::<&str>)?;
+            let browser_item = MenuItem::with_id(
+                app,
+                "open_browser",
+                "Open in Browser (localhost:4000)",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                "Quit WLauncher & Stop Server",
+                true,
+                None::<&str>,
+            )?;
+
+            let tray_menu = Menu::with_items(app, &[&open_item, &browser_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("WLauncher — Localhost Watch Server Running (:4000)")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "open_browser" => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            let _ = Command::new("cmd")
+                                .args(["/C", "start", "", &format!("http://localhost:{}", SERVER_PORT)])
+                                .spawn();
+                        }
+                    }
+                    "quit" => {
+                        let state = app.state::<ServerProcessState>();
+                        stop_server(&state);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Minimize to Windows 11 system tray on close so friends stay connected to your host server
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building WLauncher desktop application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<ServerProcessState>();
+            stop_server(&state);
+        }
+    });
+}

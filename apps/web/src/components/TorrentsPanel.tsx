@@ -1,0 +1,1158 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CheckSquare,
+  Download,
+  ExternalLink,
+  Film,
+  ListPlus,
+  Loader2,
+  Magnet,
+  Play,
+  Plus,
+  Power,
+  RefreshCw,
+  Rss,
+  Search,
+  Server,
+  Square,
+  Subtitles,
+  Trash2,
+  Upload,
+  Users,
+} from 'lucide-react';
+import type {
+  MediaItem,
+  TorrentInfo,
+  TorrentProvider,
+  TorrentSearchResponse,
+  TorrentSearchResult,
+} from '@wlauncher/shared';
+import { getApiBaseUrl } from '../lib/socket';
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
+}
+
+type SubTab = 'browser' | 'active' | 'sources';
+
+interface TorrentsPanelProps {
+  serverUrl: string;
+  isLocalHost: boolean;
+  userName: string;
+  contextTitle?: string | null;
+  onClearContextTitle?: () => void;
+  onPlayMediaInRoom: (media: MediaItem) => void;
+  onAddMediaToQueue: (media: MediaItem) => void;
+}
+
+export function TorrentsPanel({
+  serverUrl,
+  isLocalHost,
+  userName,
+  contextTitle,
+  onClearContextTitle,
+  onPlayMediaInRoom,
+  onAddMediaToQueue,
+}: TorrentsPanelProps) {
+  const [subTab, setSubTab] = useState<SubTab>('browser');
+
+  // Active streamer state
+  const [torrents, setTorrents] = useState<TorrentInfo[]>([]);
+  const [magnetInput, setMagnetInput] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [busyFileKey, setBusyFileKey] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Providers state
+  const [providers, setProviders] = useState<TorrentProvider[]>([]);
+  const [newProvName, setNewProvName] = useState('');
+  const [newProvType, setNewProvType] = useState<'torznab' | 'rss'>('torznab');
+  const [newProvUrl, setNewProvUrl] = useState('');
+  const [newProvKey, setNewProvKey] = useState('');
+  const [savingProv, setSavingProv] = useState(false);
+
+  // Prowlarr / Jackett bridge sync state
+  const [bridgeStatus, setBridgeStatus] = useState<{ prowlarrRunning: boolean; jackettRunning: boolean }>({
+    prowlarrRunning: false,
+    jackettRunning: false,
+  });
+  const [bridgeApp, setBridgeApp] = useState<'prowlarr' | 'jackett'>('prowlarr');
+  const [bridgeUrl, setBridgeUrl] = useState('http://localhost:9696');
+  const [bridgeKey, setBridgeKey] = useState('');
+  const [syncingBridge, setSyncingBridge] = useState(false);
+
+  // Torrent browser search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedProviderFilter, setSelectedProviderFilter] = useState<string>('all');
+  const [qualityFilter, setQualityFilter] = useState<string>('All');
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState<TorrentSearchResult[]>([]);
+  const [providerErrors, setProviderErrors] = useState<TorrentSearchResponse['providerErrors']>([]);
+  const [selectedResultIds, setSelectedResultIds] = useState<Record<string, boolean>>({});
+  const [busyResultId, setBusyResultId] = useState<string | null>(null);
+  const [batchAdding, setBatchAdding] = useState(false);
+
+  const base = getApiBaseUrl(serverUrl);
+
+  const fetchTorrents = async () => {
+    try {
+      const res = await fetch(`${base}/api/torrents`);
+      if (res.ok) setTorrents(await res.json());
+    } catch {
+      // ignore transient poll errors
+    }
+  };
+
+  const fetchProviders = async () => {
+    try {
+      const [provRes, bridgeRes] = await Promise.all([
+        fetch(`${base}/api/providers`),
+        fetch(`${base}/api/providers/bridge-status`),
+      ]);
+      if (provRes.ok) setProviders(await provRes.json());
+      if (bridgeRes.ok) setBridgeStatus(await bridgeRes.json());
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleSyncBridge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bridgeKey.trim()) return;
+    setSyncingBridge(true);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/providers/sync-bridge`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app: bridgeApp,
+          url: bridgeUrl.trim(),
+          apiKey: bridgeKey.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || `Failed to sync from ${bridgeApp}.`);
+        return;
+      }
+      setProviders(data.providers ?? []);
+      flashStatus(
+        `Synced & activated ${data.syncedCount} indexer(s) from ${bridgeApp === 'prowlarr' ? 'Prowlarr' : 'Jackett'}!`
+      );
+    } catch {
+      setError(`Could not reach ${bridgeApp}. Make sure it is running locally.`);
+    } finally {
+      setSyncingBridge(false);
+    }
+  };
+
+  const runSearch = async (q: string, provId = selectedProviderFilter) => {
+    setSearching(true);
+    setError(null);
+    setSelectedResultIds({});
+    try {
+      const qs = new URLSearchParams();
+      if (q.trim()) qs.set('q', q.trim());
+      if (provId && provId !== 'all') qs.set('providerId', provId);
+      const res = await fetch(`${base}/api/torrents/search?${qs.toString()}`);
+      const data: TorrentSearchResponse = await res.json();
+      setSearchResults(data.results ?? []);
+      setProviderErrors(data.providerErrors ?? []);
+    } catch {
+      setError('Failed to search torrent providers.');
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchProviders();
+    void fetchTorrents();
+    const interval = window.setInterval(() => void fetchTorrents(), 2500);
+    return () => window.clearInterval(interval);
+  }, [serverUrl]);
+
+  // Auto-populate and search when user jumps here from Discover / Watchlist
+  useEffect(() => {
+    if (contextTitle) {
+      setSearchQuery(contextTitle);
+      setSubTab('browser');
+      void runSearch(contextTitle, selectedProviderFilter);
+    } else if (searchResults.length === 0) {
+      void runSearch('', 'all');
+    }
+  }, [contextTitle]);
+
+  const filteredResults = useMemo(() => {
+    if (qualityFilter === 'All') return searchResults;
+    return searchResults.filter((r) => r.quality === qualityFilter);
+  }, [searchResults, qualityFilter]);
+
+  const selectedResults = useMemo(
+    () => filteredResults.filter((r) => selectedResultIds[r.id]),
+    [filteredResults, selectedResultIds]
+  );
+
+  const activeProviderCount = providers.filter((p) => p.enabled).length;
+
+  const flashStatus = (msg: string) => {
+    setStatusMessage(msg);
+    setTimeout(() => setStatusMessage((cur) => (cur === msg ? null : cur)), 4000);
+  };
+
+  const handleAddMagnet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!magnetInput.trim()) return;
+    setAdding(true);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/torrents/add`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ magnet: magnetInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Failed to add magnet link.');
+      } else {
+        setMagnetInput('');
+        flashStatus(`Added "${data.name}" to Active Streamer!`);
+        void fetchTorrents();
+      }
+    } catch {
+      setError('Failed to connect to localhost torrent engine.');
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const handleUploadTorrentFile = async (file: File) => {
+    setAdding(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch(`${base}/api/torrents/add`, { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) setError(data.error || 'Failed to add .torrent file.');
+      else {
+        flashStatus(`Added "${data.name}"!`);
+        void fetchTorrents();
+      }
+    } finally {
+      setAdding(false);
+    }
+  };
+
+  const handleAddSingleFromBrowser = async (item: TorrentSearchResult, autoStream: boolean) => {
+    if (!isLocalHost) {
+      setError('Only the localhost host can activate/add torrents.');
+      return;
+    }
+    setBusyResultId(item.id);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/torrents/add`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ magnet: item.magnetOrUrl }),
+      });
+      const torrent: TorrentInfo = await res.json();
+      if (!res.ok) {
+        setError((torrent as unknown as { error?: string }).error || 'Could not add torrent.');
+        return;
+      }
+      await fetchTorrents();
+
+      if (autoStream) {
+        const firstVideo = torrent.files.find((f) => f.isVideo);
+        if (firstVideo) {
+          await handleStreamFile(torrent.infoHash, firstVideo.index, 'play');
+          return;
+        }
+        flashStatus(`Added "${torrent.name}" — open Active Streamer once peers return the episode list.`);
+        setSubTab('active');
+      } else {
+        flashStatus(`Activated "${torrent.name}" in Active Streamer!`);
+      }
+    } catch {
+      setError('Failed to add torrent from browser.');
+    } finally {
+      setBusyResultId(null);
+    }
+  };
+
+  const handleBatchAdd = async (targets: TorrentSearchResult[]) => {
+    if (!isLocalHost || targets.length === 0) return;
+    setBatchAdding(true);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/torrents/add-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sources: targets.map((t) => t.magnetOrUrl) }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Batch add failed.');
+        return;
+      }
+      setSelectedResultIds({});
+      await fetchTorrents();
+      flashStatus(
+        `Activated ${data.added?.length ?? 0} torrent(s) in Active Streamer${
+          data.failed?.length ? ` (${data.failed.length} failed)` : ''
+        }.`
+      );
+      setSubTab('active');
+    } catch {
+      setError('Failed to batch-add torrents.');
+    } finally {
+      setBatchAdding(false);
+    }
+  };
+
+  const handleStreamFile = async (infoHash: string, fileIndex: number, mode: 'play' | 'queue') => {
+    const key = `${infoHash}:${fileIndex}`;
+    setBusyFileKey(key);
+    try {
+      const res = await fetch(`${base}/api/torrents/${infoHash}/media`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIndex, addedBy: userName }),
+      });
+      const media = await res.json();
+      if (!res.ok) {
+        setError(media.error || 'Failed to prepare torrent stream.');
+        return;
+      }
+      if (mode === 'play') onPlayMediaInRoom(media);
+      else {
+        onAddMediaToQueue(media);
+        flashStatus(`Added "${media.title}" to Room Queue.`);
+      }
+    } finally {
+      setBusyFileKey(null);
+    }
+  };
+
+  const handleRemoveTorrent = async (infoHash: string, deleteFiles: boolean) => {
+    await fetch(`${base}/api/torrents/${infoHash}?deleteFiles=${deleteFiles ? '1' : '0'}`, {
+      method: 'DELETE',
+    });
+    void fetchTorrents();
+  };
+
+  const handleToggleProvider = async (id: string, enabled: boolean) => {
+    await fetch(`${base}/api/providers/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    void fetchProviders();
+  };
+
+  const handleToggleAllProviders = async (enabled: boolean) => {
+    await fetch(`${base}/api/providers/toggle-all`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    void fetchProviders();
+  };
+
+  const handleAddProvider = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newProvName.trim() || !newProvUrl.trim()) return;
+    setSavingProv(true);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/providers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newProvName.trim(),
+          type: newProvType,
+          url: newProvUrl.trim(),
+          apiKey: newProvKey.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Failed to add provider.');
+        return;
+      }
+      setNewProvName('');
+      setNewProvUrl('');
+      setNewProvKey('');
+      flashStatus(`Activated source "${data.name}"!`);
+      void fetchProviders();
+    } finally {
+      setSavingProv(false);
+    }
+  };
+
+  const handleDeleteProvider = async (id: string) => {
+    await fetch(`${base}/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    void fetchProviders();
+  };
+
+  return (
+    <div className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-5">
+      {/* Header + Sub-Tab Navigation */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-white flex items-center gap-2">
+            <Magnet className="w-5 h-5 text-cyan-400" />
+            Torrent Browser & Magnet Streamer
+          </h2>
+          <p className="text-xs text-slate-400">
+            Browse activated torrent sources, batch-add torrents, and stream sequentially to your room
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1.5 wl-bg-panel p-1 rounded-xl border self-start">
+          <button
+            type="button"
+            onClick={() => setSubTab('browser')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              subTab === 'browser' ? 'wl-btn-accent' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            Torrent Browser
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('active')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              subTab === 'active' ? 'wl-btn-accent' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5" />
+            Active Streamer
+            {torrents.length > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-white text-[10px]">
+                {torrents.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('sources')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              subTab === 'sources' ? 'wl-btn-accent' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Server className="w-3.5 h-3.5" />
+            Sources ({activeProviderCount})
+          </button>
+        </div>
+      </div>
+
+      {/* Feedback Banners */}
+      {statusMessage && (
+        <div className="px-3.5 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2">
+          <Check className="w-4 h-4 shrink-0" />
+          {statusMessage}
+        </div>
+      )}
+      {error && (
+        <div className="px-3.5 py-2 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {/* ==================== TAB 1: TORRENT BROWSER ==================== */}
+      {subTab === 'browser' && (
+        <div className="space-y-4">
+          {/* Search & Filters Bar */}
+          <div className="p-4 rounded-2xl bg-[#121521] border border-white/10 space-y-3">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runSearch(searchQuery, selectedProviderFilter);
+              }}
+              className="flex flex-col sm:flex-row gap-2"
+            >
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search torrents across activated sources (e.g. Blender, Sci-Fi, Anime Title 1080p)..."
+                  className="w-full bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl pl-9 pr-3 py-2.5 text-xs text-white outline-none"
+                />
+              </div>
+
+              <select
+                value={selectedProviderFilter}
+                onChange={(e) => {
+                  setSelectedProviderFilter(e.target.value);
+                  void runSearch(searchQuery, e.target.value);
+                }}
+                className="bg-[#0b0d14] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none cursor-pointer"
+              >
+                <option value="all">All Active Sources ({activeProviderCount})</option>
+                {providers
+                  .filter((p) => p.enabled)
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </select>
+
+              <button
+                type="submit"
+                disabled={searching}
+                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+              >
+                {searching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
+                Search
+              </button>
+            </form>
+
+            {/* Quality Filters + Multi-Select Batch Controls */}
+            <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {['All', '4K', '1080p', '720p', 'Batch'].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => setQualityFilter(q)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                      qualityFilter === q
+                        ? 'bg-violet-600/25 border-violet-500/60 text-white'
+                        : 'bg-[#0b0d14] border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {q}
+                  </button>
+                ))}
+                {contextTitle && onClearContextTitle && (
+                  <button
+                    type="button"
+                    onClick={onClearContextTitle}
+                    className="text-[11px] text-cyan-300 hover:text-cyan-200 px-2 py-1 cursor-pointer"
+                  >
+                    Clear &ldquo;{contextTitle}&rdquo; ×
+                  </button>
+                )}
+              </div>
+
+              {isLocalHost && filteredResults.length > 0 && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allSelected =
+                        filteredResults.length > 0 &&
+                        filteredResults.every((r) => selectedResultIds[r.id]);
+                      if (allSelected) {
+                        setSelectedResultIds({});
+                      } else {
+                        const next: Record<string, boolean> = {};
+                        filteredResults.forEach((r) => {
+                          next[r.id] = true;
+                        });
+                        setSelectedResultIds(next);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <CheckSquare className="w-3.5 h-3.5 text-violet-400" />
+                    {filteredResults.every((r) => selectedResultIds[r.id]) ? 'Unselect All' : 'Select All'}
+                  </button>
+
+                  {selectedResults.length > 0 ? (
+                    <button
+                      type="button"
+                      disabled={batchAdding}
+                      onClick={() => void handleBatchAdd(selectedResults)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {batchAdding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                      Add Selected ({selectedResults.length})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={batchAdding}
+                      onClick={() => void handleBatchAdd(filteredResults.slice(0, 10))}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/40 disabled:opacity-50 text-[11px] font-semibold text-cyan-200 flex items-center gap-1.5 cursor-pointer"
+                      title="Activate & add top results into your torrent streamer"
+                    >
+                      {batchAdding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                      Add All ({Math.min(10, filteredResults.length)})
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {providerErrors.length > 0 && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 space-y-1">
+              {providerErrors.map((pe) => (
+                <p key={pe.providerId}>
+                  <strong>{pe.providerName}:</strong> {pe.error}
+                </p>
+              ))}
+            </div>
+          )}
+
+          {/* Results List */}
+          {searching ? (
+            <div className="py-16 flex flex-col items-center justify-center gap-2 text-slate-400">
+              <Loader2 className="w-7 h-7 animate-spin text-cyan-400" />
+              <span className="text-xs">Searching {activeProviderCount} active torrent source(s)...</span>
+            </div>
+          ) : activeProviderCount === 0 ? (
+            <div className="py-14 text-center rounded-2xl border border-dashed border-white/10 bg-[#10131e]/60 space-y-3">
+              <Server className="w-8 h-8 text-slate-600 mx-auto" />
+              <p className="text-sm font-semibold text-slate-200">No Torrent Sources Activated</p>
+              <p className="text-xs text-slate-400">
+                Activate built-in sources or connect your own Jackett / Prowlarr Torznab or RSS feeds.
+              </p>
+              <button
+                type="button"
+                onClick={() => setSubTab('sources')}
+                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer"
+              >
+                Open Sources Manager
+              </button>
+            </div>
+          ) : filteredResults.length === 0 ? (
+            <div className="py-14 text-center rounded-2xl border border-dashed border-white/10 bg-[#10131e]/60 space-y-2">
+              <Search className="w-8 h-8 text-slate-600 mx-auto" />
+              <p className="text-sm font-semibold text-slate-300">No matching torrents found</p>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Try a broader keyword, switch quality filter to All, or connect a Jackett / Prowlarr Torznab or RSS indexer in the <strong>Sources</strong> tab.
+              </p>
+            </div>
+          ) : (
+            <div className="rounded-2xl bg-[#121521] border border-white/10 divide-y divide-white/5 overflow-hidden">
+              {filteredResults.map((item) => {
+                const checked = Boolean(selectedResultIds[item.id]);
+                const busy = busyResultId === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    className={`px-4 py-3 flex items-center justify-between gap-3 transition ${
+                      checked ? 'bg-violet-600/10' : 'hover:bg-white/[0.03]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      {isLocalHost && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSelectedResultIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                          }
+                          className="mt-0.5 text-slate-400 hover:text-violet-400 cursor-pointer shrink-0"
+                          aria-label="Select torrent"
+                        >
+                          {checked ? (
+                            <CheckSquare className="w-4 h-4 text-violet-400" />
+                          ) : (
+                            <Square className="w-4 h-4" />
+                          )}
+                        </button>
+                      )}
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="text-xs font-semibold text-slate-100 break-words">{item.title}</p>
+                          {item.quality && item.quality !== 'Other' && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                              {item.quality}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 mt-1 text-[11px] text-slate-400 flex-wrap">
+                          <span className="text-violet-300 font-medium">{item.providerName}</span>
+                          <span>Size: {formatBytes(item.sizeBytes)}</span>
+                          {item.seeders !== undefined && (
+                            <span className="text-emerald-400 font-medium">▲ {item.seeders} seeds</span>
+                          )}
+                          {item.infoUrl && (
+                            <a
+                              href={item.infoUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-slate-400 hover:text-white inline-flex items-center gap-0.5"
+                            >
+                              Info <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {isLocalHost && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleAddSingleFromBrowser(item, true)}
+                          className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                        >
+                          {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3 fill-current" />}
+                          Stream
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleAddSingleFromBrowser(item, false)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-50 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                          title="Add to Active Streamer list"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Add
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 2: ACTIVE STREAMER ==================== */}
+      {subTab === 'active' && (
+        <div className="space-y-5">
+          {/* Manual Magnet / .torrent Box */}
+          <div className="p-4 rounded-2xl bg-[#121521] border border-white/10 space-y-3">
+            {isLocalHost ? (
+              <form onSubmit={handleAddMagnet} className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={magnetInput}
+                  onChange={(e) => setMagnetInput(e.target.value)}
+                  placeholder="Paste magnet:?xt=urn:btih:... or direct .torrent URL"
+                  className="flex-1 bg-[#0b0d14] border border-white/10 focus:border-cyan-500 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={adding || !magnetInput.trim()}
+                  className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-45 text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {adding ? <Loader2 className="w-4 h-4 animate-spin" /> : <Magnet className="w-4 h-4" />}
+                  {adding ? 'Connecting...' : 'Add Magnet'}
+                </button>
+                <label className="px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer shrink-0">
+                  <Upload className="w-3.5 h-3.5" />
+                  .torrent
+                  <input
+                    type="file"
+                    accept=".torrent"
+                    disabled={adding}
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleUploadTorrentFile(f);
+                      e.currentTarget.value = '';
+                    }}
+                  />
+                </label>
+              </form>
+            ) : (
+              <p className="text-xs text-slate-400">
+                Only the localhost host can add or remove torrents. Pick any ready episode below to watch together.
+              </p>
+            )}
+          </div>
+
+          {torrents.length === 0 ? (
+            <div className="py-14 text-center rounded-2xl border border-dashed border-white/10 bg-[#10131e]/50 space-y-2">
+              <Download className="w-8 h-8 text-slate-600 mx-auto" />
+              <p className="text-sm font-semibold text-slate-300">No Active Torrents Yet</p>
+              <p className="text-xs text-slate-500">
+                Add torrents from the <strong>Torrent Browser</strong> tab or paste a magnet link above.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {torrents.map((t) => {
+                const pct = Math.round((t.progress || 0) * 100);
+                const videoFiles = t.files.filter((f) => f.isVideo);
+                const subFiles = t.files.filter((f) => f.isSubtitle);
+
+                return (
+                  <div
+                    key={t.infoHash}
+                    className="rounded-2xl bg-[#121521] border border-white/10 overflow-hidden"
+                  >
+                    <div className="p-4 border-b border-white/10 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-bold text-white truncate">{t.name}</h3>
+                          <div className="flex items-center gap-3 mt-1 text-[11px] text-slate-400 flex-wrap">
+                            <span className="flex items-center gap-1 text-emerald-400 font-medium">
+                              <ArrowDown className="w-3 h-3" />
+                              {formatBytes(t.downloadSpeed)}/s
+                            </span>
+                            <span className="flex items-center gap-1 text-cyan-400">
+                              <ArrowUp className="w-3 h-3" />
+                              {formatBytes(t.uploadSpeed)}/s
+                            </span>
+                            <span className="flex items-center gap-1">
+                              <Users className="w-3 h-3" />
+                              {t.numPeers} peers
+                            </span>
+                            <span>
+                              {formatBytes(t.downloaded)} / {formatBytes(t.length)} ({pct}%)
+                            </span>
+                          </div>
+                        </div>
+
+                        {isLocalHost && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveTorrent(t.infoHash, false)}
+                              className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-slate-300 cursor-pointer"
+                            >
+                              Stop
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveTorrent(t.infoHash, true)}
+                              className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 cursor-pointer"
+                              title="Remove torrent and delete downloaded files"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-500"
+                          style={{ width: `${Math.max(2, pct)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-white/5 max-h-72 overflow-y-auto bg-[#0d1019]">
+                      {!t.ready ? (
+                        <div className="p-4 flex items-center gap-2 text-xs text-slate-400">
+                          <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                          Fetching torrent metadata from peers...
+                        </div>
+                      ) : videoFiles.length === 0 ? (
+                        <div className="p-4 text-xs text-slate-500">No playable video files found in this torrent.</div>
+                      ) : (
+                        videoFiles.map((f) => {
+                          const filePct = Math.round((f.progress || 0) * 100);
+                          const isBusy = busyFileKey === `${t.infoHash}:${f.index}`;
+                          return (
+                            <div
+                              key={f.index}
+                              className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03]"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <Film className="w-4 h-4 text-violet-400 shrink-0" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-medium text-slate-100 truncate">{f.name}</p>
+                                  <p className="text-[10px] text-slate-400">
+                                    {formatBytes(f.length)} · {filePct}% cached
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleStreamFile(t.infoHash, f.index, 'play')}
+                                  className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Play className="w-3 h-3 fill-current" />
+                                  Stream to Room
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleStreamFile(t.infoHash, f.index, 'queue')}
+                                  className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 cursor-pointer"
+                                  title="Add episode to room queue"
+                                >
+                                  <ListPlus className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                      {subFiles.length > 0 && (
+                        <div className="px-4 py-2 text-[11px] text-cyan-300/80 flex items-center gap-1.5 bg-cyan-500/5">
+                          <Subtitles className="w-3.5 h-3.5" />
+                          {subFiles.length} subtitle {subFiles.length === 1 ? 'file' : 'files'} auto-attached
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 3: MANAGE SOURCES (TORZNAB / RSS) ==================== */}
+      {subTab === 'sources' && (
+        <div className="space-y-5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <h3 className="text-sm font-bold text-white">Torrent Browser Sources</h3>
+              <p className="text-xs text-slate-400">
+                Activate or deactivate sources, or connect your own Prowlarr / Jackett (Torznab) and RSS torrent feeds
+              </p>
+            </div>
+            {isLocalHost && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleAllProviders(true)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-xs font-semibold text-emerald-300 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Power className="w-3.5 h-3.5" />
+                  Activate All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleToggleAllProviders(false)}
+                  className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-300 cursor-pointer"
+                >
+                  Disable All
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Prowlarr / Jackett 1-Click Auto-Sync */}
+          {isLocalHost && (
+            <form
+              onSubmit={handleSyncBridge}
+              className="p-5 rounded-2xl bg-[#121521] border border-cyan-500/25 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <RefreshCw className="w-4 h-4 text-cyan-400" />
+                    Sync All Indexers from Prowlarr or Jackett
+                  </h4>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Connect your local Prowlarr or Jackett instance to import and activate all configured indexers in one click.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 text-[10px]">
+                  <span
+                    className={`px-2 py-0.5 rounded-full border ${
+                      bridgeStatus.prowlarrRunning
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-white/5 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    Prowlarr: {bridgeStatus.prowlarrRunning ? 'Running (:9696)' : 'Not Running'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full border ${
+                      bridgeStatus.jackettRunning
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : 'bg-white/5 border-white/10 text-slate-400'
+                    }`}
+                  >
+                    Jackett: {bridgeStatus.jackettRunning ? 'Running (:9117)' : 'Not Running'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <select
+                  value={bridgeApp}
+                  onChange={(e) => {
+                    const next = e.target.value as 'prowlarr' | 'jackett';
+                    setBridgeApp(next);
+                    setBridgeUrl(next === 'prowlarr' ? 'http://localhost:9696' : 'http://localhost:9117');
+                  }}
+                  className="sm:col-span-3 bg-[#0b0d14] border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-200 outline-none cursor-pointer"
+                >
+                  <option value="prowlarr">Prowlarr (:9696)</option>
+                  <option value="jackett">Jackett (:9117)</option>
+                </select>
+                <input
+                  type="url"
+                  value={bridgeUrl}
+                  onChange={(e) => setBridgeUrl(e.target.value)}
+                  placeholder="http://localhost:9696"
+                  className="sm:col-span-4 bg-[#0b0d14] border border-white/10 focus:border-cyan-500 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none"
+                />
+                <input
+                  type="password"
+                  value={bridgeKey}
+                  onChange={(e) => setBridgeKey(e.target.value)}
+                  placeholder="API Key"
+                  className="sm:col-span-3 bg-[#0b0d14] border border-white/10 focus:border-cyan-500 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={syncingBridge || !bridgeKey.trim()}
+                  className="sm:col-span-2 px-3 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer"
+                >
+                  {syncingBridge ? 'Syncing...' : 'Sync All'}
+                </button>
+              </div>
+
+              {!bridgeStatus.prowlarrRunning && !bridgeStatus.jackettRunning && (
+                <p className="text-[11px] text-slate-400">
+                  Not installed yet? Run <code className="text-cyan-300">install-prowlarr.bat</code> in the WLauncher folder (or{' '}
+                  <code className="text-cyan-300">winget install TeamProwlarr.Prowlarr</code> /{' '}
+                  <code className="text-cyan-300">winget install Jackett.Jackett</code>), then open{' '}
+                  <a href="http://localhost:9696" target="_blank" rel="noreferrer" className="text-violet-300 underline">
+                    localhost:9696
+                  </a>{' '}
+                  to grab your API key.
+                </p>
+              )}
+            </form>
+          )}
+
+          {/* Configured Providers List */}
+          <div className="rounded-2xl bg-[#121521] border border-white/10 divide-y divide-white/5">
+            {providers.map((p) => (
+              <div key={p.id} className="p-4 flex items-center justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                      p.enabled ? 'bg-violet-600/25 text-violet-300' : 'bg-white/5 text-slate-500'
+                    }`}
+                  >
+                    {p.type === 'rss' ? <Rss className="w-4 h-4" /> : <Server className="w-4 h-4" />}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-bold text-white">{p.name}</span>
+                      <span className="text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded bg-white/10 text-slate-300">
+                        {p.type}
+                      </span>
+                      {p.builtIn && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300">
+                          Built-in
+                        </span>
+                      )}
+                    </div>
+                    {p.description && <p className="text-[11px] text-slate-400 mt-0.5">{p.description}</p>}
+                    {p.url && <p className="text-[10px] font-mono text-slate-500 truncate mt-0.5">{p.url}</p>}
+                  </div>
+                </div>
+
+                {isLocalHost && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleProvider(p.id, !p.enabled)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                        p.enabled
+                          ? 'bg-emerald-600/25 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-600/35'
+                          : 'bg-white/5 border border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {p.enabled ? 'Active' : 'Inactive'}
+                    </button>
+                    {!p.builtIn && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteProvider(p.id)}
+                        className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                        title="Remove provider"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {/* Add New Torznab / RSS Provider Form */}
+          {isLocalHost && (
+            <form
+              onSubmit={handleAddProvider}
+              className="p-5 rounded-2xl bg-[#121521] border border-white/10 space-y-3"
+            >
+              <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
+                <Plus className="w-4 h-4 text-violet-400" />
+                Add Custom Source (Jackett / Prowlarr Torznab or RSS Feed)
+              </h4>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="text"
+                  value={newProvName}
+                  onChange={(e) => setNewProvName(e.target.value)}
+                  placeholder="Source Name (e.g. My Prowlarr)"
+                  className="bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                />
+                <select
+                  value={newProvType}
+                  onChange={(e) => setNewProvType(e.target.value as 'torznab' | 'rss')}
+                  className="bg-[#0b0d14] border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-200 outline-none cursor-pointer"
+                >
+                  <option value="torznab">Torznab API (Jackett / Prowlarr)</option>
+                  <option value="rss">RSS / Atom Torrent Feed</option>
+                </select>
+                <input
+                  type="password"
+                  value={newProvKey}
+                  onChange={(e) => setNewProvKey(e.target.value)}
+                  placeholder="API Key (optional, for Torznab)"
+                  className="bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl px-3 py-2 text-xs text-white outline-none"
+                />
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  value={newProvUrl}
+                  onChange={(e) => setNewProvUrl(e.target.value)}
+                  placeholder={
+                    newProvType === 'torznab'
+                      ? 'http://localhost:9117/api/v2.0/indexers/all/results/torznab/'
+                      : 'https://example.com/rss?q={query}  (optional {query} placeholder)'
+                  }
+                  className="flex-1 bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={savingProv || !newProvName.trim() || !newProvUrl.trim()}
+                  className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer shrink-0"
+                >
+                  {savingProv ? 'Adding...' : 'Add & Activate'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

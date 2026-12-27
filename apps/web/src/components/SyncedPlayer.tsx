@@ -1,0 +1,942 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Captions,
+  CheckCircle2,
+  FastForward,
+  Film,
+  HardDriveDownload,
+  Loader2,
+  Maximize,
+  Minimize,
+  Pause,
+  Play,
+  Plus,
+  Rewind,
+  RotateCcw,
+  SkipForward,
+  Sparkles,
+  Upload,
+  Users,
+  Volume2,
+  VolumeX,
+  Zap,
+} from 'lucide-react';
+import {
+  calculateDriftCorrection,
+  computeExpectedPositionSec,
+  formatTimeSec,
+  type MediaItem,
+  type PlaybackCommand,
+  type PlaybackState,
+  type RoomMember,
+  type SubtitleTrack,
+} from '@wlauncher/shared';
+import type { FloatingReaction } from '../hooks/useRoom';
+import { getApiBaseUrl, resolveMediaUrl } from '../lib/socket';
+
+const QUICK_REACTIONS = ['🔥', '😂', '😭', '😱', '❤️', '👏', '💀'];
+const MAX_RAM_PRELOAD_BYTES = 600 * 1024 * 1024; // 600 MB safe browser RAM preload cap
+
+interface SyncedPlayerProps {
+  serverUrl: string;
+  media: MediaItem | null;
+  members: RoomMember[];
+  queueCount: number;
+  playback: PlaybackState;
+  clockOffsetMs: number;
+  canControl: boolean;
+  someoneSpeaking: boolean;
+  voiceDucking: boolean;
+  ffmpegAvailable: boolean;
+  reactions: FloatingReaction[];
+  onCommand: (cmd: Omit<PlaybackCommand, 'roomId'>) => void;
+  onBufferingChange: (isBuffering: boolean, bufferProgress?: number, readyToPlay?: boolean) => void;
+  onOpenMediaPicker: () => void;
+  onNextInQueue: () => void;
+  onAddSubtitle: (sub: SubtitleTrack) => void;
+  onSendReaction: (emoji: string) => void;
+  onTimeUpdateExternal?: (sec: number) => void;
+  seekTriggerSec?: { seq: number; sec: number } | null;
+}
+
+export function SyncedPlayer({
+  serverUrl,
+  media,
+  members,
+  queueCount,
+  playback,
+  clockOffsetMs,
+  canControl,
+  someoneSpeaking,
+  voiceDucking,
+  ffmpegAvailable,
+  reactions,
+  onCommand,
+  onBufferingChange,
+  onOpenMediaPicker,
+  onNextInQueue,
+  onAddSubtitle,
+  onSendReaction,
+  onTimeUpdateExternal,
+  seekTriggerSec,
+}: SyncedPlayerProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const subInputRef = useRef<HTMLInputElement | null>(null);
+  const isApplyingSyncRef = useRef(false);
+  const blobUrlRef = useRef<string | null>(null);
+  const preloadAbortRef = useRef<AbortController | null>(null);
+  const lastReportedPctRef = useRef<number>(-1);
+
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [bufferedPct, setBufferedPct] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+  const [muted, setMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [activeSubId, setActiveSubId] = useState<string>('off');
+  const [streamMode, setStreamMode] = useState<'default' | 'remux' | 'transcode'>('default');
+  const [syncBadge, setSyncBadge] = useState<{ label: string; ok: boolean }>({ label: 'In Sync', ok: true });
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [showControls, setShowControls] = useState(true);
+  const hideTimerRef = useRef<number | null>(null);
+
+  // Zero-Lag Full Preloader state
+  const [zeroLagEnabled, setZeroLagEnabled] = useState(true);
+  const [preloadedBlobUrl, setPreloadedBlobUrl] = useState<string | null>(null);
+  const [preloadState, setPreloadState] = useState<{
+    status: 'idle' | 'loading' | 'ready' | 'streaming-only';
+    pct: number;
+    loadedMB: number;
+    totalMB: number;
+    speedMBs: number;
+  }>({ status: 'idle', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+  const [dismissedPreloadOverlay, setDismissedPreloadOverlay] = useState(false);
+
+  // Reset per-video state when media changes
+  useEffect(() => {
+    setStreamMode('default');
+    setAutoplayBlocked(false);
+    setDismissedPreloadOverlay(false);
+    setBufferedPct(0);
+    lastReportedPctRef.current = -1;
+    if (media && media.subtitles.length > 0) {
+      setActiveSubId(media.subtitles[0].id);
+    } else {
+      setActiveSubId('off');
+    }
+  }, [media?.id]);
+
+  // Compute network stream URL
+  const networkStreamUrl = (() => {
+    if (!media) return '';
+    let url = media.streamUrl;
+    if ((media.sourceType === 'local' || media.sourceType === 'torrent') && streamMode !== 'default') {
+      const clean = url.split('?')[0];
+      url = `${clean}?mode=${streamMode}`;
+    }
+    return resolveMediaUrl(url, serverUrl);
+  })();
+
+  // Zero-Lag Full Preload Effect: fetches entire video into browser RAM Blob so playback & seeking have 0ms lag!
+  useEffect(() => {
+    if (preloadAbortRef.current) {
+      preloadAbortRef.current.abort();
+      preloadAbortRef.current = null;
+    }
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setPreloadedBlobUrl(null);
+
+    if (!media || !networkStreamUrl || !zeroLagEnabled) {
+      setPreloadState({ status: 'idle', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+      return;
+    }
+
+    // Live FFmpeg remux/transcode streams don't have a fixed Content-Length -> use smart streaming buffer
+    if (networkStreamUrl.includes('mode=remux') || networkStreamUrl.includes('mode=transcode')) {
+      setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+      return;
+    }
+
+    const controller = new AbortController();
+    preloadAbortRef.current = controller;
+
+    const runPreload = async () => {
+      try {
+        setPreloadState({ status: 'loading', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+        onBufferingChange(true, 0, false);
+
+        const res = await fetch(networkStreamUrl, { signal: controller.signal });
+        if (!res.ok || !res.body) {
+          setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+          onBufferingChange(false, 0, true);
+          return;
+        }
+
+        const totalBytes = Number(res.headers.get('content-length') || 0);
+        if (!totalBytes || totalBytes > MAX_RAM_PRELOAD_BYTES) {
+          // Very large file (>600MB) or chunked stream: cancel RAM blob preload and let native progressive buffer handle it
+          controller.abort();
+          setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+          onBufferingChange(false, 10, true);
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let loadedBytes = 0;
+        const startedAt = performance.now();
+        let lastUiUpdate = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loadedBytes += value.byteLength;
+            const now = performance.now();
+            if (now - lastUiUpdate > 160 || loadedBytes === totalBytes) {
+              lastUiUpdate = now;
+              const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
+              const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
+              const speedMBs = loadedBytes / (1024 * 1024) / elapsedSec;
+              setPreloadState({
+                status: 'loading',
+                pct,
+                loadedMB: Number((loadedBytes / (1024 * 1024)).toFixed(1)),
+                totalMB: Number((totalBytes / (1024 * 1024)).toFixed(1)),
+                speedMBs: Number(speedMBs.toFixed(1)),
+              });
+              setBufferedPct(pct);
+              if (Math.abs(pct - lastReportedPctRef.current) >= 10) {
+                lastReportedPctRef.current = pct;
+                onBufferingChange(pct < 100, pct, pct >= 100);
+              }
+            }
+          }
+        }
+
+        if (controller.signal.aborted) return;
+
+        const mime = res.headers.get('content-type') || media.mimeType || 'video/mp4';
+        const blob = new Blob(chunks as BlobPart[], { type: mime });
+        const objectUrl = URL.createObjectURL(blob);
+        blobUrlRef.current = objectUrl;
+        setPreloadedBlobUrl(objectUrl);
+        setBufferedPct(100);
+        setPreloadState({
+          status: 'ready',
+          pct: 100,
+          loadedMB: Number((totalBytes / (1024 * 1024)).toFixed(1)),
+          totalMB: Number((totalBytes / (1024 * 1024)).toFixed(1)),
+          speedMBs: 0,
+        });
+        onBufferingChange(false, 100, true);
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        // Fallback smoothly to normal streaming (e.g. if remote CORS blocks fetch)
+        setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
+        onBufferingChange(false, 0, true);
+      }
+    };
+
+    void runPreload();
+
+    return () => {
+      controller.abort();
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, [media?.id, networkStreamUrl, zeroLagEnabled]);
+
+  const effectiveVideoSrc = preloadedBlobUrl || networkStreamUrl;
+
+  // Apply volume & voice ducking
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const duckFactor = voiceDucking && someoneSpeaking ? 0.35 : 1;
+    video.volume = Math.max(0, Math.min(1, volume * duckFactor));
+    video.muted = muted;
+  }, [volume, muted, voiceDucking, someoneSpeaking]);
+
+  // Manage active HTML5 text track
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const tracks = video.textTracks;
+    for (let i = 0; i < tracks.length; i++) {
+      const t = tracks[i];
+      t.mode = t.id === activeSubId ? 'showing' : 'disabled';
+    }
+  }, [activeSubId, media?.subtitles]);
+
+  // External seek requests (e.g. clicking a timestamp in chat)
+  useEffect(() => {
+    if (!seekTriggerSec || !canControl || !media) return;
+    onCommand({ action: 'seek', positionSec: seekTriggerSec.sec });
+  }, [seekTriggerSec?.seq]);
+
+  // Authoritative sync effect whenever server playback state updates or src swaps to preloaded blob
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !media) return;
+
+    const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+    isApplyingSyncRef.current = true;
+
+    const drift = Math.abs(video.currentTime - expected);
+    if (Number.isFinite(expected) && drift > 0.35) {
+      try {
+        video.currentTime = expected;
+      } catch {
+        // video metadata not loaded yet
+      }
+    }
+
+    video.playbackRate = playback.playbackRate || 1;
+
+    if (playback.status === 'playing') {
+      const p = video.play();
+      if (p) {
+        p.then(() => setAutoplayBlocked(false)).catch(() => setAutoplayBlocked(true));
+      }
+    } else {
+      video.pause();
+    }
+
+    const timer = window.setTimeout(() => {
+      isApplyingSyncRef.current = false;
+    }, 300);
+
+    return () => window.clearTimeout(timer);
+  }, [playback, clockOffsetMs, media?.id, effectiveVideoSrc]);
+
+  // Periodic drift correction while playing
+  useEffect(() => {
+    if (!media || playback.status !== 'playing') {
+      setSyncBadge({ label: playback.status === 'paused' ? 'Paused' : 'Ready', ok: true });
+      return;
+    }
+
+    const interval = window.setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) return;
+
+      const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+      const correction = calculateDriftCorrection(video.currentTime, expected, playback.playbackRate || 1);
+      const ms = Math.round(Math.abs(correction.driftSec) * 1000);
+
+      if (correction.action === 'none') {
+        if (video.playbackRate !== (playback.playbackRate || 1)) {
+          video.playbackRate = playback.playbackRate || 1;
+        }
+        setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
+      } else if (correction.action === 'rate') {
+        video.playbackRate = correction.suggestedRate;
+        setSyncBadge({ label: `Catching up (${ms}ms)`, ok: true });
+      } else {
+        isApplyingSyncRef.current = true;
+        video.currentTime = correction.targetPositionSec;
+        video.playbackRate = playback.playbackRate || 1;
+        setSyncBadge({ label: `Re-synced`, ok: false });
+        window.setTimeout(() => {
+          isApplyingSyncRef.current = false;
+        }, 250);
+      }
+    }, 2000);
+
+    return () => window.clearInterval(interval);
+  }, [media, playback, clockOffsetMs]);
+
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Keyboard shortcuts (Space, Left/Right, F) when not typing in an input
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (!media) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === 'ArrowRight') {
+        seekBy(5);
+      } else if (e.code === 'ArrowLeft') {
+        seekBy(-5);
+      } else if (e.key.toLowerCase() === 'f') {
+        toggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  const bumpControls = () => {
+    setShowControls(true);
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = window.setTimeout(() => {
+      if (playback.status === 'playing') setShowControls(false);
+    }, 3000);
+  };
+
+  const togglePlay = () => {
+    if (!media) return;
+    if (autoplayBlocked && videoRef.current) {
+      videoRef.current.play().then(() => setAutoplayBlocked(false)).catch(() => {});
+      return;
+    }
+    if (!canControl) return;
+    const pos = videoRef.current?.currentTime ?? playback.positionSec;
+    onCommand({
+      action: playback.status === 'playing' ? 'pause' : 'play',
+      positionSec: pos,
+    });
+  };
+
+  const seekBy = (deltaSec: number) => {
+    if (!canControl || !media || !videoRef.current) return;
+    const next = Math.max(0, Math.min(duration || 999999, videoRef.current.currentTime + deltaSec));
+    onCommand({ action: 'seek', positionSec: next });
+  };
+
+  const handleSeekBar = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!canControl || !media) return;
+    const next = Number(e.target.value);
+    setCurrentTime(next);
+    onCommand({ action: 'seek', positionSec: next });
+  };
+
+  const toggleFullscreen = () => {
+    if (!containerRef.current) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen();
+    } else {
+      void containerRef.current.requestFullscreen();
+    }
+  };
+
+  const handleUploadSubtitle = async (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    const base = getApiBaseUrl(serverUrl);
+    const res = await fetch(`${base}/api/subtitles/upload`, { method: 'POST', body: form });
+    if (!res.ok) return;
+    const sub: SubtitleTrack = await res.json();
+    onAddSubtitle(sub);
+    setActiveSubId(sub.id);
+  };
+
+  const updateNativeBuffer = (v: HTMLVideoElement) => {
+    if (preloadState.status === 'ready') {
+      setBufferedPct(100);
+      return;
+    }
+    if (!v.duration || !Number.isFinite(v.duration) || v.buffered.length === 0) return;
+    const end = v.buffered.end(v.buffered.length - 1);
+    const pct = Math.min(100, Math.round((end / v.duration) * 100));
+    setBufferedPct(pct);
+    const ahead = end - v.currentTime;
+    if (preloadState.status === 'streaming-only' && Math.abs(pct - lastReportedPctRef.current) >= 15) {
+      lastReportedPctRef.current = pct;
+      onBufferingChange(ahead < 3, pct, ahead >= 10 || pct >= 95);
+    }
+  };
+
+  const readyMembersCount = members.filter((m) => m.readyToPlay).length;
+  const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const showPreloadCard =
+    Boolean(media) &&
+    preloadState.status === 'loading' &&
+    playback.status === 'paused' &&
+    !dismissedPreloadOverlay;
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseMove={bumpControls}
+      onMouseLeave={() => {
+        if (playback.status === 'playing') setShowControls(false);
+      }}
+      className="relative w-full h-full bg-[#04050a] flex flex-col justify-center overflow-hidden select-none group"
+    >
+      {media ? (
+        <>
+          <video
+            ref={videoRef}
+            key={effectiveVideoSrc}
+            src={effectiveVideoSrc}
+            preload="auto"
+            crossOrigin="anonymous"
+            playsInline
+            onClick={togglePlay}
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+              const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+              if (expected > 0.5 && Number.isFinite(expected)) {
+                try {
+                  v.currentTime = expected;
+                } catch {
+                  // ignore
+                }
+              }
+              if (playback.status === 'playing') {
+                v.play().catch(() => setAutoplayBlocked(true));
+              }
+            }}
+            onProgress={(e) => updateNativeBuffer(e.currentTarget)}
+            onTimeUpdate={(e) => {
+              const t = e.currentTarget.currentTime;
+              setCurrentTime(t);
+              onTimeUpdateExternal?.(t);
+              updateNativeBuffer(e.currentTarget);
+            }}
+            onWaiting={() => onBufferingChange(true)}
+            onPlaying={() => onBufferingChange(false, undefined, true)}
+            onCanPlay={() => onBufferingChange(false, undefined, true)}
+            onEnded={() => {
+              if (canControl && queueCount > 0) {
+                onNextInQueue();
+              }
+            }}
+            className="w-full h-full object-contain cursor-pointer"
+          >
+            {media.subtitles.map((sub) => (
+              <track
+                key={sub.id}
+                id={sub.id}
+                kind="subtitles"
+                label={sub.label}
+                src={resolveMediaUrl(sub.url, serverUrl)}
+                default={sub.id === activeSubId}
+              />
+            ))}
+          </video>
+
+          {/* Top Cinema Glass HUD */}
+          <div
+            className={`absolute top-0 inset-x-0 px-4 py-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent flex items-center justify-between gap-3 transition-opacity duration-200 ${
+              showControls || playback.status === 'paused' ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-bold text-white truncate max-w-md drop-shadow">{media.title}</h2>
+                <span
+                  className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border shrink-0 backdrop-blur ${
+                    syncBadge.ok
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                  }`}
+                >
+                  {syncBadge.label}
+                </span>
+
+                {preloadState.status === 'ready' && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 flex items-center gap-1 shrink-0">
+                    <Zap className="w-3 h-3" />
+                    100% Preloaded · Zero-Lag
+                  </span>
+                )}
+
+                {preloadState.status === 'loading' && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-violet-500/25 text-violet-200 border border-violet-400/40 flex items-center gap-1 shrink-0">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Preloading {preloadState.pct}%
+                  </span>
+                )}
+
+                {members.length > 1 && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-black/50 text-slate-200 border border-white/15 flex items-center gap-1 shrink-0">
+                    <Users className="w-3 h-3 text-emerald-400" />
+                    Ready {readyMembersCount}/{members.length}
+                  </span>
+                )}
+              </div>
+              {media.subtitle && <p className="text-[11px] text-slate-300/75 truncate">{media.subtitle}</p>}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setZeroLagEnabled((v) => !v)}
+                title="Zero-Lag Preload: downloads entire video into browser RAM before watching so seeking & playback have zero lag"
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border backdrop-blur transition cursor-pointer ${
+                  zeroLagEnabled
+                    ? 'bg-cyan-500/20 border-cyan-400/40 text-cyan-200'
+                    : 'bg-black/55 border-white/15 text-slate-400 hover:text-white'
+                }`}
+              >
+                <HardDriveDownload className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">Preload</span>
+              </button>
+
+              {(media.sourceType === 'local' || media.sourceType === 'torrent') && ffmpegAvailable && (
+                <select
+                  value={streamMode}
+                  onChange={(e) => setStreamMode(e.target.value as 'default' | 'remux' | 'transcode')}
+                  title="Stream compatibility mode"
+                  className="bg-black/65 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur"
+                >
+                  <option value="default">Auto Stream</option>
+                  <option value="remux">Fast Remux (MKV→MP4)</option>
+                  <option value="transcode">720p Bandwidth Saver</option>
+                </select>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenMediaPicker}
+                className="px-2.5 py-1 rounded-lg bg-white/12 hover:bg-white/20 border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 backdrop-blur cursor-pointer"
+              >
+                <Film className="w-3.5 h-3.5" />
+                Change
+              </button>
+            </div>
+          </div>
+
+          {/* Zero-Lag Preload Progress Overlay (before hitting Play so there's zero lag!) */}
+          {showPreloadCard && (
+            <div className="absolute inset-0 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 z-10">
+              <div className="w-full max-w-md rounded-2xl bg-[#111524]/95 border border-violet-500/35 p-5 shadow-2xl space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-600/30 to-cyan-500/30 border border-cyan-400/30 flex items-center justify-center shrink-0">
+                    <HardDriveDownload className="w-5 h-5 text-cyan-300 animate-pulse" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-white">Preloading Video for Zero-Lag Watch</h3>
+                    <p className="text-[11px] text-slate-400 truncate">{media.title}</p>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-cyan-300">{preloadState.pct}%</span>
+                    <span className="text-[11px] text-slate-400 font-mono">
+                      {preloadState.loadedMB} / {preloadState.totalMB || '?'} MB
+                      {preloadState.speedMBs > 0 ? ` · ${preloadState.speedMBs} MB/s` : ''}
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-violet-500 via-fuchsia-500 to-cyan-400 transition-all duration-200"
+                      style={{ width: `${Math.max(4, preloadState.pct)}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-slate-400">
+                    Once 100%, seeking &amp; watching have 0 buffering screens.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedPreloadOverlay(true);
+                      if (canControl) {
+                        onCommand({ action: 'play', positionSec: playback.positionSec });
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-white shrink-0 cursor-pointer"
+                  >
+                    Play Now
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Ready-to-Start Banner when 100% preloaded & still paused at 0:00 */}
+          {preloadState.status === 'ready' && playback.status === 'paused' && currentTime < 1 && !autoplayBlocked && (
+            <button
+              type="button"
+              onClick={togglePlay}
+              disabled={!canControl}
+              className="absolute inset-0 m-auto w-fit h-fit px-6 py-3.5 rounded-2xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-70 text-white font-bold text-sm shadow-2xl shadow-violet-600/40 flex items-center gap-2.5 backdrop-blur cursor-pointer transition hover:scale-105"
+            >
+              <CheckCircle2 className="w-5 h-5 text-emerald-200" />
+              <span>100% Preloaded — Start Watching Together</span>
+            </button>
+          )}
+
+          {/* Click-to-unmute / resume overlay when browser blocks autoplay */}
+          {autoplayBlocked && (
+            <button
+              type="button"
+              onClick={togglePlay}
+              className="absolute inset-0 m-auto w-fit h-fit px-6 py-3.5 rounded-2xl bg-violet-600/95 hover:bg-violet-500 text-white font-semibold text-sm shadow-2xl flex items-center gap-2.5 backdrop-blur cursor-pointer"
+            >
+              <Play className="w-5 h-5 fill-current" />
+              Click to Sync &amp; Resume Playback
+            </button>
+          )}
+
+          {/* Floating Emoji Reactions */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-20 h-44 overflow-hidden">
+            {reactions.map((r) => (
+              <div
+                key={r.id}
+                style={{ left: `${r.leftPct}%` }}
+                className="absolute bottom-0 flex flex-col items-center animate-float-reaction"
+              >
+                <span className="text-3xl drop-shadow-[0_4px_12px_rgba(0,0,0,0.8)]">{r.emoji}</span>
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-black/70 text-slate-200 mt-0.5">
+                  {r.senderName}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* Bottom Cinema Controls */}
+          <div
+            className={`absolute bottom-0 inset-x-0 px-4 pb-3.5 pt-12 bg-gradient-to-t from-black/95 via-black/65 to-transparent transition-opacity duration-200 ${
+              showControls || playback.status === 'paused' ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            {/* Dual-Layer Buffered + Played Progress Bar */}
+            <div className="flex items-center gap-3 mb-2.5">
+              <span className="text-[11px] font-mono text-slate-200 w-12 text-right">
+                {formatTimeSec(currentTime)}
+              </span>
+              <div className="relative flex-1 h-4 flex items-center">
+                <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                  {/* Buffered progress bar */}
+                  <div
+                    className="h-full bg-white/30 transition-all duration-300"
+                    style={{ width: `${bufferedPct}%` }}
+                  />
+                </div>
+                {/* Played progress fill */}
+                <div
+                  className="pointer-events-none absolute left-0 h-1.5 rounded-full"
+                  style={{
+                    width: `${playedPct}%`,
+                    background: 'linear-gradient(90deg, var(--wl-accent), var(--wl-accent-2))',
+                  }}
+                />
+                <input
+                  type="range"
+                  min={0}
+                  max={duration || 100}
+                  step={0.5}
+                  value={Math.min(currentTime, duration || 100)}
+                  disabled={!canControl}
+                  onChange={handleSeekBar}
+                  className="absolute inset-0 w-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
+                />
+              </div>
+              <span className="text-[11px] font-mono text-slate-400 w-12">
+                {formatTimeSec(duration)}
+              </span>
+            </div>
+
+            {/* Buttons Row */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  disabled={!canControl && !autoplayBlocked}
+                  className="p-2 rounded-xl wl-btn-accent disabled:opacity-40 cursor-pointer"
+                  title={playback.status === 'playing' ? 'Pause (Space)' : 'Play (Space)'}
+                >
+                  {playback.status === 'playing' ? (
+                    <Pause className="w-4 h-4 fill-current" />
+                  ) : (
+                    <Play className="w-4 h-4 fill-current" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(-10)}
+                  disabled={!canControl}
+                  className="p-1.5 rounded-lg hover:bg-white/10 disabled:opacity-40 text-slate-200 cursor-pointer"
+                  title="Back 10s"
+                >
+                  <Rewind className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => seekBy(10)}
+                  disabled={!canControl}
+                  className="p-1.5 rounded-lg hover:bg-white/10 disabled:opacity-40 text-slate-200 cursor-pointer"
+                  title="Forward 10s"
+                >
+                  <FastForward className="w-4 h-4" />
+                </button>
+
+                {queueCount > 0 && canControl && (
+                  <button
+                    type="button"
+                    onClick={onNextInQueue}
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-cyan-300 cursor-pointer"
+                    title="Next in queue"
+                  >
+                    <SkipForward className="w-4 h-4" />
+                  </button>
+                )}
+
+                <div className="flex items-center gap-1.5 ml-1">
+                  <button
+                    type="button"
+                    onClick={() => setMuted((m) => !m)}
+                    className="p-1.5 rounded-lg hover:bg-white/10 text-slate-200 cursor-pointer"
+                  >
+                    {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      setVolume(Number(e.target.value));
+                      setMuted(false);
+                    }}
+                    className="w-16 sm:w-20 w-slider cursor-pointer"
+                  />
+                  {voiceDucking && someoneSpeaking && (
+                    <span className="text-[10px] text-emerald-300 bg-emerald-500/15 px-1.5 py-0.5 rounded">
+                      Ducking
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Quick Reactions */}
+              <div className="hidden md:flex items-center gap-1 bg-black/55 backdrop-blur px-2.5 py-1 rounded-full border border-white/10">
+                {QUICK_REACTIONS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={() => onSendReaction(emoji)}
+                    className="hover:scale-125 transition text-sm px-1 cursor-pointer"
+                    title={`React ${emoji}`}
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+
+              {/* Right Controls: Subtitles, Speed, Re-sync, Fullscreen */}
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={subInputRef}
+                  type="file"
+                  accept=".vtt,.srt,.ass,.ssa"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleUploadSubtitle(file);
+                    e.currentTarget.value = '';
+                  }}
+                />
+                <div className="flex items-center bg-white/10 backdrop-blur rounded-lg overflow-hidden border border-white/10">
+                  <Captions className="w-3.5 h-3.5 text-slate-300 ml-2" />
+                  <select
+                    value={activeSubId}
+                    onChange={(e) => setActiveSubId(e.target.value)}
+                    className="bg-transparent text-[11px] text-slate-200 px-1.5 py-1 outline-none cursor-pointer max-w-28"
+                  >
+                    <option value="off" className="bg-[#111524]">Subs: Off</option>
+                    {media.subtitles.map((s) => (
+                      <option key={s.id} value={s.id} className="bg-[#111524]">
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => subInputRef.current?.click()}
+                    title="Upload .srt, .vtt, or .ass subtitle file"
+                    className="px-1.5 py-1 hover:bg-white/15 text-slate-300 border-l border-white/10 cursor-pointer"
+                  >
+                    <Upload className="w-3 h-3" />
+                  </button>
+                </div>
+
+                {canControl && (
+                  <select
+                    value={playback.playbackRate}
+                    onChange={(e) =>
+                      onCommand({
+                        action: 'rate',
+                        positionSec: videoRef.current?.currentTime ?? playback.positionSec,
+                        playbackRate: Number(e.target.value),
+                      })
+                    }
+                    className="bg-white/10 backdrop-blur border border-white/10 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer"
+                  >
+                    {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
+                      <option key={r} value={r} className="bg-[#111524]">
+                        {r}x
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const v = videoRef.current;
+                    if (!v) return;
+                    v.currentTime = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+                  }}
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
+                  title="Force re-sync to room clock"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-slate-200 cursor-pointer"
+                  title="Fullscreen (F)"
+                >
+                  {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+          </div>
+        </>
+      ) : (
+        /* Empty Cinema Stage */
+        <div className="flex flex-col items-center justify-center text-center p-8 max-w-md mx-auto">
+          <div className="w-20 h-20 rounded-3xl bg-gradient-to-br from-violet-600/25 via-fuchsia-500/15 to-cyan-500/25 border border-violet-500/35 flex items-center justify-center mb-5 shadow-2xl shadow-violet-900/30">
+            <Sparkles className="w-9 h-9 text-violet-300" />
+          </div>
+          <h3 className="text-xl font-extrabold text-white mb-2 tracking-tight">Ready for Watch Night</h3>
+          <p className="text-xs text-slate-400 leading-relaxed mb-6">
+            Pick an anime episode or movie from your PC, paste a stream link, or stream from your Torrent Browser. WLauncher preloads the video before watching so there&apos;s zero mid-watch lag.
+          </p>
+          <button
+            type="button"
+            onClick={onOpenMediaPicker}
+            className="px-6 py-3 rounded-2xl wl-btn-accent text-sm font-bold flex items-center gap-2 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Choose Anime or Movie
+          </button>
+          <p className="text-[11px] text-slate-500 mt-4 flex items-center gap-1.5">
+            <Zap className="w-3.5 h-3.5 text-cyan-400" />
+            Friends stream directly from your localhost server—zero extra downloads
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}

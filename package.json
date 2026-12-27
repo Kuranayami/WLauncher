@@ -1,0 +1,26 @@
+{
+  "name": "wlauncher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "WLauncher — Self-hosted Discord + Seanime watch-together platform for Web, Windows 11, and Android",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n SERVER,WEB -c cyan,magenta \"npm run dev -w @wlauncher/server\" \"npm run dev -w @wlauncher/web\"",
+    "dev:server": "npm run dev -w @wlauncher/server",
+    "dev:web": "npm run dev -w @wlauncher/web",
+    "dev:desktop": "npm run build -w @wlauncher/shared && npm run build -w @wlauncher/web && npm run build -w @wlauncher/server && npm run dev -w @wlauncher/desktop",
+    "build": "npm run build -w @wlauncher/shared && npm run build -w @wlauncher/web && npm run build -w @wlauncher/server",
+    "build:desktop": "npm run build && npm run build -w @wlauncher/desktop",
+    "sync:mobile": "npm run build -w @wlauncher/shared && npm run build -w @wlauncher/web && npm run sync -w @wlauncher/mobile",
+    "open:android": "npm run open:android -w @wlauncher/mobile",
+    "start": "npm run start -w @wlauncher/server",
+    "typecheck": "npm run typecheck -w @wlauncher/shared && npm run typecheck -w @wlauncher/server && npm run typecheck -w @wlauncher/web"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}

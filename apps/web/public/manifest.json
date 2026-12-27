@@ -1,0 +1,10 @@
+{
+  "name": "WLauncher — Watch Anime & Movies Together",
+  "short_name": "WLauncher",
+  "description": "Self-hosted Discord + Seanime watch-together platform with synced playback, video calls, and chat.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#06080f",
+  "theme_color": "#06080f",
+  "orientation": "any"
+}
