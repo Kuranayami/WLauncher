@@ -563,7 +563,7 @@ async function main() {
     });
 
     socket.on('room:create', (req, cb) => {
-      const res = roomManager.createRoom(req);
+      const res = roomManager.createRoom(req, socket.id);
       if (res.ok) broadcastRoomSummaries();
       cb(res);
     });

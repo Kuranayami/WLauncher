@@ -242,6 +242,18 @@ export default function App() {
     setActiveThemeId(id);
   };
 
+  const handleDeleteRoom = async (roomIdToDelete: string) => {
+    const res = await deleteRoom(roomIdToDelete);
+    if (res.ok && room && room.id === roomIdToDelete) {
+      if (rtc.inCall) rtc.leaveCall();
+      const nextRoom = rooms.find((r) => r.id !== roomIdToDelete);
+      if (nextRoom) {
+        await joinRoom(nextRoom.id, profile);
+      }
+    }
+    return res;
+  };
+
   const handleSaveProfile = async (next: UserProfile) => {
     const res = await updateProfile(next);
     if (!res.ok) return { ok: false, error: res.error };
@@ -555,7 +567,7 @@ export default function App() {
                 }
                 return { ok: res.ok, error: res.error };
               }}
-              onDeleteRoom={deleteRoom}
+              onDeleteRoom={handleDeleteRoom}
               onOpenEditProfile={() => setProfileModalOpen(true)}
               onOpenShare={() => setShareModalOpen(true)}
               onOpenMediaPicker={() => setMediaPickerOpen(true)}
@@ -794,7 +806,7 @@ export default function App() {
                   }
                   return { ok: res.ok, error: res.error };
                 }}
-                onDeleteRoom={deleteRoom}
+                onDeleteRoom={handleDeleteRoom}
                 onOpenEditProfile={() => {
                   setMobileDrawer('none');
                   setProfileModalOpen(true);

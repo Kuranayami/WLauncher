@@ -19,6 +19,7 @@ interface InternalRoom {
   name: string;
   description?: string;
   passcode: string | null;
+  createdBySocketId?: string;
   hostOnlyControl: boolean;
   waitForBuffering: boolean;
   members: Map<string, RoomMember>;
@@ -119,7 +120,7 @@ export class RoomManager {
     }));
   }
 
-  createRoom(req: CreateRoomRequest): { ok: boolean; room?: RoomSummary; error?: string } {
+  createRoom(req: CreateRoomRequest, creatorSocketId?: string): { ok: boolean; room?: RoomSummary; error?: string } {
     if (this.rooms.size >= 20) {
       return { ok: false, error: 'Room limit reached (max 20 rooms).' };
     }
@@ -132,6 +133,7 @@ export class RoomManager {
       id = `${id}-${crypto.randomBytes(2).toString('hex')}`;
     }
     const created = this.createRoomInternal(id, name.slice(0, 40), req.description?.trim(), req.passcode);
+    created.createdBySocketId = creatorSocketId;
     return {
       ok: true,
       room: {
@@ -167,9 +169,14 @@ export class RoomManager {
     if (this.rooms.size <= 1) {
       return { ok: false, error: 'Cannot delete the last remaining room.' };
     }
-    const member = room.members.get(socketId);
-    if (!isLocalHostClient && !member?.isHost) {
-      return { ok: false, error: 'Only the host can delete a room.' };
+
+    const memberInTarget = room.members.get(socketId);
+    const currentRoomId = this.socketToRoom.get(socketId);
+    const memberInCurrent = currentRoomId ? this.rooms.get(currentRoomId)?.members.get(socketId) : undefined;
+    const isCreator = Boolean(room.createdBySocketId && room.createdBySocketId === socketId);
+
+    if (!isLocalHostClient && !memberInTarget?.isHost && !memberInCurrent?.isHost && !isCreator) {
+      return { ok: false, error: 'Only a room host can delete rooms.' };
     }
 
     const affectedSocketIds = Array.from(room.members.keys());

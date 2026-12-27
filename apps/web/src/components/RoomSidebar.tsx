@@ -121,6 +121,12 @@ export function RoomSidebar({
             </button>
           </div>
 
+          {roomErr && (
+            <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-[11px] text-rose-200">
+              {roomErr}
+            </div>
+          )}
+
           {creating && (
             <form onSubmit={handleCreate} className="mb-2.5 p-2.5 rounded-xl wl-bg-input border space-y-2">
               <input
@@ -139,7 +145,6 @@ export function RoomSidebar({
                 placeholder="Passcode (optional)"
                 className="w-full wl-bg-elevated border rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/30"
               />
-              {roomErr && <p className="text-[10px] text-rose-300">{roomErr}</p>}
               <div className="flex justify-end gap-1.5">
                 <button
                   type="button"
@@ -196,23 +201,29 @@ export function RoomSidebar({
                       confirming ? (
                         <button
                           type="button"
-                          onClick={async () => {
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setRoomErr(null);
                             const res = await onDeleteRoom(r.id);
                             setConfirmDeleteId(null);
                             if (!res.ok) setRoomErr(res.error || 'Could not delete room.');
                           }}
-                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
                         >
-                          Del?
+                          Confirm
                         </button>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(r.id)}
-                          className="p-1 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRoomErr(null);
+                            setConfirmDeleteId(r.id);
+                          }}
+                          className="p-1.5 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
                           title={`Delete #${r.name}`}
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )
                     )}
