@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Bookmark,
   BookmarkCheck,
@@ -13,6 +14,7 @@ import {
   Mic,
   Play,
   Search,
+  Server,
   Sparkles,
   Star,
   Tv,
@@ -70,6 +72,7 @@ export function DiscoverHub({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [emptyReason, setEmptyReason] = useState<string | null>(null);
   const [needsTmdbKey, setNeedsTmdbKey] = useState(false);
   const [tmdbKeyInput, setTmdbKeyInput] = useState('');
   const [savingKey, setSavingKey] = useState(false);
@@ -104,7 +107,10 @@ export function DiscoverHub({
       else setLoading(true);
 
       setError(null);
-      if (!append) setNeedsTmdbKey(false);
+      if (!append) {
+        setNeedsTmdbKey(false);
+        setEmptyReason(null);
+      }
 
       try {
         let fetchedItems: CatalogItem[] = [];
@@ -131,6 +137,9 @@ export function DiscoverHub({
           }
           fetchedItems = data.items ?? [];
           nextAvailable = Boolean(data.hasNextPage ?? fetchedItems.length >= 15);
+          if (!append && fetchedItems.length === 0 && data.emptyReason) {
+            setEmptyReason(data.emptyReason);
+          }
         } else {
           const qs = new URLSearchParams({ category: activeTab, page: String(pageNum) });
           if (searchStr.trim()) qs.set('q', searchStr.trim());
@@ -145,6 +154,9 @@ export function DiscoverHub({
           }
           fetchedItems = data.items ?? [];
           nextAvailable = Boolean(data.hasNextPage ?? fetchedItems.length >= 15);
+          if (!append && fetchedItems.length === 0 && data.emptyReason) {
+            setEmptyReason(data.emptyReason);
+          }
         }
 
         if (reqSeq !== requestSeqRef.current) return;
@@ -262,7 +274,9 @@ export function DiscoverHub({
   return (
     <div
       ref={scrollContainerRef}
-      className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-6 wl-animate-page"
+      className={`h-full w-full wl-bg-ambient p-4 lg:p-6 space-y-6 wl-animate-page ${
+        selected ? 'overflow-hidden' : 'overflow-y-auto'
+      }`}
     >
       {/* Top Search + Category Bar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -273,9 +287,9 @@ export function DiscoverHub({
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             {tab === 'tagalog-dub'
-              ? 'Popular Tagalog-dubbed anime · Click Watch to auto-filter Tagalog Dub torrents'
+              ? 'Only shows anime verified to have Tagalog Dub torrents in your active sources'
               : tab === 'english-dub'
-                ? 'Popular English-dubbed anime · Click Watch to auto-filter Eng Dub torrents'
+                ? 'Only shows anime verified to have English Dub / Dual Audio torrents in your active sources'
                 : 'Anime, Movies & TV ready out of the box (no API key needed) · Scroll to auto-load more'}
           </p>
         </div>
@@ -480,19 +494,63 @@ export function DiscoverHub({
 
       {/* Poster Grid with Skeleton Shimmer */}
       {loading ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
-          {Array.from({ length: 12 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="rounded-2xl overflow-hidden wl-bg-panel border flex flex-col"
-            >
-              <div className="aspect-[2/3] skeleton-shimmer" />
-              <div className="p-3 space-y-2">
-                <div className="h-3.5 w-4/5 rounded skeleton-shimmer" />
-                <div className="h-2.5 w-1/2 rounded skeleton-shimmer" />
-              </div>
+        <div className="space-y-4">
+          {(tab === 'tagalog-dub' || tab === 'english-dub') && (
+            <div className="flex items-center gap-2 text-xs text-slate-400 px-1">
+              <Loader2 className="w-3.5 h-3.5 animate-spin wl-accent-text" />
+              Checking your active torrent sources for available{' '}
+              {tab === 'tagalog-dub' ? 'Tagalog Dub' : 'English Dub'} anime...
             </div>
-          ))}
+          )}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-4">
+            {Array.from({ length: 12 }).map((_, idx) => (
+              <div
+                key={idx}
+                className="rounded-2xl overflow-hidden wl-bg-panel border flex flex-col"
+              >
+                <div className="aspect-[2/3] skeleton-shimmer" />
+                <div className="p-3 space-y-2">
+                  <div className="h-3.5 w-4/5 rounded skeleton-shimmer" />
+                  <div className="h-2.5 w-1/2 rounded skeleton-shimmer" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : items.length === 0 && !needsTmdbKey && !error ? (
+        <div className="py-16 px-6 text-center rounded-3xl border border-dashed border-white/12 wl-bg-panel max-w-xl mx-auto space-y-3 wl-animate-modal">
+          <div className="w-12 h-12 rounded-2xl bg-white/[0.06] border border-white/10 flex items-center justify-center mx-auto">
+            {tab === 'tagalog-dub' ? (
+              <Languages className="w-6 h-6 text-rose-400" />
+            ) : tab === 'english-dub' ? (
+              <Mic className="w-6 h-6 text-amber-400" />
+            ) : (
+              <Film className="w-6 h-6 text-slate-400" />
+            )}
+          </div>
+          <h3 className="text-sm font-bold text-white">
+            {tab === 'tagalog-dub'
+              ? 'No Tagalog Dub Found in Your Sources'
+              : tab === 'english-dub'
+                ? 'No English Dub Found in Your Sources'
+                : 'No Matching Titles Found'}
+          </h3>
+          <p className="text-xs text-slate-400 leading-relaxed max-w-md mx-auto">
+            {emptyReason ||
+              'Try a different search term or check your active sources in Torrent Browser.'}
+          </p>
+          {(tab === 'tagalog-dub' || tab === 'english-dub') && (
+            <div className="pt-1 flex items-center justify-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => onOpenTorrentsWithTitle('', activeAudioPref)}
+                className="px-4 py-2 rounded-xl wl-btn-accent text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Server className="w-3.5 h-3.5" />
+                Open Torrent Browser &amp; Sources
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <>
@@ -628,177 +686,169 @@ export function DiscoverHub({
         </>
       )}
 
-      {/* Detail Modal */}
-      {selected && (
-        <div
-          onClick={() => setSelected(null)}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 wl-animate-fade"
-        >
+      {/* Detail Preview Modal — portaled to document.body so it stays fixed center even while scrolling */}
+      {selected &&
+        createPortal(
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl wl-bg-panel border rounded-3xl overflow-hidden shadow-2xl max-h-[88vh] flex flex-col wl-animate-modal"
+            onClick={() => setSelected(null)}
+            className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 sm:p-6 wl-animate-fade"
           >
-            <div className="relative h-48 bg-[#080a10] shrink-0">
-              {(selected.bannerImage || selected.coverImage) && (
-                <img
-                  src={selected.bannerImage || selected.coverImage}
-                  alt={selected.title}
-                  className="w-full h-full object-cover opacity-55"
-                />
-              )}
-              <div className="absolute inset-0 bg-gradient-to-t from-[#111524] via-[#111524]/45 to-transparent" />
-              <button
-                type="button"
-                onClick={() => setSelected(null)}
-                className="absolute top-3 right-3 p-2 rounded-full bg-black/60 hover:bg-black/85 text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 -mt-16 relative overflow-y-auto space-y-4">
-              <div className="flex gap-4 items-end">
-                {selected.coverImage && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-2xl wl-bg-panel border border-white/12 rounded-3xl overflow-hidden shadow-2xl shadow-black/80 max-h-[88vh] flex flex-col wl-animate-modal"
+            >
+              <div className="relative h-52 sm:h-56 bg-black shrink-0">
+                {(selected.bannerImage || selected.coverImage) && (
                   <img
-                    src={selected.coverImage}
+                    src={selected.bannerImage || selected.coverImage}
                     alt={selected.title}
-                    className="w-24 h-36 object-cover rounded-2xl border-2 border-black/80 shadow-xl shrink-0"
+                    className="w-full h-full object-cover opacity-60"
                   />
                 )}
-                <div className="min-w-0 pb-1">
-                  <h3 className="text-lg font-extrabold text-white leading-snug">{selected.title}</h3>
-                  {selected.nativeTitle && (
-                    <p className="text-xs text-slate-400 truncate">{selected.nativeTitle}</p>
+                <div
+                  className="absolute inset-0"
+                  style={{
+                    background:
+                      'linear-gradient(to top, var(--wl-bg-panel) 4%, color-mix(in srgb, var(--wl-bg-panel) 50%, transparent) 55%, rgba(0,0,0,0.2) 100%)',
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSelected(null)}
+                  className="absolute top-3.5 right-3.5 p-2 rounded-full bg-black/65 hover:bg-black/90 border border-white/15 text-white transition cursor-pointer"
+                  aria-label="Close preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="px-5 sm:px-6 pb-6 -mt-20 relative overflow-y-auto space-y-4">
+                <div className="flex gap-4 items-end">
+                  {selected.coverImage ? (
+                    <img
+                      src={selected.coverImage}
+                      alt={selected.title}
+                      className="w-24 sm:w-28 h-36 sm:h-40 object-cover rounded-2xl border-2 border-white/15 shadow-2xl shrink-0 bg-black"
+                    />
+                  ) : (
+                    <div className="w-24 sm:w-28 h-36 sm:h-40 rounded-2xl border border-white/15 wl-bg-elevated flex items-center justify-center shrink-0">
+                      <Film className="w-8 h-8 text-slate-500" />
+                    </div>
                   )}
-                  <div className="flex items-center gap-2 mt-2 flex-wrap text-xs text-slate-300">
-                    {dubBadgeLabel && (
-                      <span
-                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                          tab === 'tagalog-dub'
-                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
-                            : 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
-                        }`}
-                      >
-                        {dubBadgeLabel}
-                      </span>
+                  <div className="min-w-0 pb-1 space-y-1.5">
+                    <h3 className="text-lg sm:text-xl font-extrabold text-white leading-snug">
+                      {selected.title}
+                    </h3>
+                    {selected.nativeTitle && (
+                      <p className="text-xs text-slate-400 truncate">{selected.nativeTitle}</p>
                     )}
-                    {selected.score && (
-                      <span className="flex items-center gap-1 text-amber-300 font-semibold">
-                        <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
-                        {selected.score}
-                      </span>
-                    )}
-                    {selected.year && (
-                      <span className="flex items-center gap-1">
-                        <Calendar className="w-3 h-3 text-slate-400" />
-                        {selected.year}
-                      </span>
-                    )}
-                    {selected.episodes && <span>{selected.episodes} Episodes</span>}
-                    {selected.durationMin && <span>{selected.durationMin}m</span>}
+                    <div className="flex items-center gap-2 pt-0.5 flex-wrap text-xs text-slate-300">
+                      {dubBadgeLabel && (
+                        <span
+                          className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full ${
+                            tab === 'tagalog-dub'
+                              ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
+                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                          }`}
+                        >
+                          {dubBadgeLabel}
+                        </span>
+                      )}
+                      {selected.status && (tab === 'tagalog-dub' || tab === 'english-dub') && (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          {selected.status}
+                        </span>
+                      )}
+                      {selected.score && (
+                        <span className="flex items-center gap-1 text-amber-300 font-semibold">
+                          <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
+                          {selected.score}
+                        </span>
+                      )}
+                      {selected.year && (
+                        <span className="flex items-center gap-1 text-slate-300">
+                          <Calendar className="w-3 h-3 text-slate-400" />
+                          {selected.year}
+                        </span>
+                      )}
+                      {selected.episodes && <span>{selected.episodes} Episodes</span>}
+                      {selected.durationMin && <span>{selected.durationMin}m</span>}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {selected.genres.length > 0 && (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {selected.genres.map((g) => (
-                    <span
-                      key={g}
-                      className="text-[11px] px-2.5 py-0.5 rounded-full bg-white/5 border border-white/10 text-slate-300"
+                {selected.genres.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {selected.genres.map((g) => (
+                      <span
+                        key={g}
+                        className="text-[11px] px-2.5 py-0.5 rounded-full bg-white/[0.06] border border-white/10 text-slate-300"
+                      >
+                        {g}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {selected.description && (
+                  <p className="text-xs sm:text-[13px] text-slate-300 leading-relaxed whitespace-pre-line">
+                    {selected.description}
+                  </p>
+                )}
+
+                <div className="flex items-center gap-2 pt-3 flex-wrap border-t border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t = selected.title;
+                      setSelected(null);
+                      onOpenTorrentsWithTitle(t, activeAudioPref);
+                    }}
+                    className="px-4 py-2.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Magnet className="w-3.5 h-3.5" />
+                    {tab === 'tagalog-dub'
+                      ? 'Stream Tagalog Dub'
+                      : tab === 'english-dub'
+                        ? 'Stream English Dub'
+                        : 'Stream via Torrent Browser'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelected(null);
+                      onOpenLocalMediaPicker();
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/18 border border-white/10 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    Play Local File
+                  </button>
+                  {isLocalHost && (
+                    <button
+                      type="button"
+                      onClick={() => void toggleWatchlist(selected)}
+                      className="px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/15 border border-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer transition"
                     >
-                      {g}
-                    </span>
-                  ))}
+                      {watchlistMap.has(selected.id) ? (
+                        <>
+                          <BookmarkCheck className="w-3.5 h-3.5 text-emerald-400" />
+                          Saved
+                        </>
+                      ) : (
+                        <>
+                          <Bookmark className="w-3.5 h-3.5" />
+                          Add to Watchlist
+                        </>
+                      )}
+                    </button>
+                  )}
                 </div>
-              )}
-
-              {selected.description && (
-                <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-line">
-                  {selected.description}
-                </p>
-              )}
-
-              <div className="flex items-center gap-2 pt-3 flex-wrap border-t border-white/10">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const t = selected.title;
-                    setSelected(null);
-                    onOpenTorrentsWithTitle(t, activeAudioPref);
-                  }}
-                  className="px-4 py-2.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Magnet className="w-3.5 h-3.5" />
-                  {tab === 'tagalog-dub'
-                    ? 'Stream Tagalog Dub'
-                    : tab === 'english-dub'
-                      ? 'Stream English Dub'
-                      : 'Stream via Torrent Browser'}
-                </button>
-                {tab !== 'tagalog-dub' && !tab.startsWith('tmdb') && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const t = selected.title;
-                      setSelected(null);
-                      onOpenTorrentsWithTitle(t, 'tagalog');
-                    }}
-                    className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
-                  >
-                    <Languages className="w-3.5 h-3.5" />
-                    Tagalog Dub
-                  </button>
-                )}
-                {tab !== 'english-dub' && !tab.startsWith('tmdb') && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const t = selected.title;
-                      setSelected(null);
-                      onOpenTorrentsWithTitle(t, 'dub');
-                    }}
-                    className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-semibold text-amber-200 flex items-center gap-1.5 cursor-pointer transition"
-                  >
-                    <Mic className="w-3.5 h-3.5" />
-                    Eng Dub
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelected(null);
-                    onOpenLocalMediaPicker();
-                  }}
-                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  Play Local File
-                </button>
-                {isLocalHost && (
-                  <button
-                    type="button"
-                    onClick={() => void toggleWatchlist(selected)}
-                    className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {watchlistMap.has(selected.id) ? (
-                      <>
-                        <BookmarkCheck className="w-3.5 h-3.5 text-emerald-400" />
-                        Saved
-                      </>
-                    ) : (
-                      <>
-                        <Bookmark className="w-3.5 h-3.5" />
-                        Add to Watchlist
-                      </>
-                    )}
-                  </button>
-                )}
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

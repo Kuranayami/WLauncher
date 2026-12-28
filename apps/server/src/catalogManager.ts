@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CatalogItem, HostConfigSummary, WatchlistEntry } from '@wlauncher/shared';
+import type { CatalogItem, HostConfigSummary, TorrentSearchResult, WatchlistEntry } from '@wlauncher/shared';
+import type { ProviderManager } from './providerManager.js';
 
 interface PersistedConfig {
   tmdbApiKey?: string;
@@ -16,6 +17,68 @@ export interface CatalogPageResult {
   items: CatalogItem[];
   page: number;
   hasNextPage: boolean;
+  emptyReason?: string;
+}
+
+const FILIPINO_ANIME_ALIASES: Record<string, string> = {
+  'ghost fighter': 'Yu Yu Hakusho',
+  'samurai x': 'Rurouni Kenshin',
+  'knockout': 'Hajime no Ippo',
+  'knock out': 'Hajime no Ippo',
+  'eugene': 'Yu Yu Hakusho',
+  'flame of recca': 'Flame of Recca',
+  'recca': 'Flame of Recca',
+  'zenki': 'Kishin Douji Zenki',
+  'bt x': 'B\'T X',
+  'btx': 'B\'T X',
+  'voltes v': 'Choudenji Machine Voltes V',
+  'daimos': 'Toushou Daimos',
+  'mojako': 'Mojacko',
+  'super boink': 'Tonde Buurin',
+  'cedie': 'Shoukoushi Cedie',
+  'sarah ang munting prinsesa': 'Shoukoujo Sara',
+  'princess sarah': 'Shoukoujo Sara',
+};
+
+function extractAnimeNameFromTorrent(rawTitle: string): string {
+  let s = rawTitle
+    // Remove leading release group tags like [SubsPlease], [Judas], (PH-Dub)
+    .replace(/^(?:\s*[\[\(][^\]\)]{1,40}[\]\)]\s*)+/, '')
+    // Replace dots and underscores with spaces
+    .replace(/[._]+/g, ' ')
+    // Strip bracketed/parenthesized technical blocks
+    .replace(/[\[\(][^\]\)]*(?:1080p|720p|480p|2160p|4k|hevc|x265|x264|h\.?264|h\.?265|10bit|8bit|aac|flac|opus|web-?dl|webrip|bluray|bdrip|bd|dvd|dual|multi|dub|sub|tagalog|filipino|eng|jpn|raw|batch|complete|remux|\d{4})[^\]\)]*[\]\)]/gi, ' ');
+
+  // Cut off at episode/season/quality/dub markers
+  const cutPatterns = [
+    /\bS\d{1,2}\s*(?:E\d{1,4}|\s*-\s*S?\d{1,2}|\s+Complete|\s+Batch|\b)/i,
+    /\bSeason\s*\d{1,2}\b/i,
+    /\b(?:Episode|Eps?|E)\s*\d{1,4}\b/i,
+    /\s+-\s+\d{1,4}(?:\s|$|v\d)/i,
+    /\b(?:01|001)\s*[-~]\s*\d{2,4}\b/,
+    /\b(?:1080p|720p|480p|2160p|4K|UHD|WEB-?DL|WEBRip|BluRay|BDRip|DVDRip|HEVC|x265|x264|10bit|AAC|FLAC)\b/i,
+    /\b(?:Tagalog|Filipino|Pinoy|English|Eng|Dual|Multi)[\s-]*(?:Dub(?:bed)?|Audio|Sub(?:bed)?)\b/i,
+    /\b(?:Tagalog|Filipino|Dubbed|Uncensored|Complete|Batch)\b/i,
+    /\b(?:19\d{2}|20\d{2})\b/,
+  ];
+
+  for (const re of cutPatterns) {
+    const idx = s.search(re);
+    if (idx > 2) {
+      s = s.slice(0, idx);
+    }
+  }
+
+  s = s
+    .replace(/[\[\]\(\)\{\}]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\s\-–—:|/\\]+$/g, '')
+    .trim();
+
+  if (s.length < 2) return '';
+  const alias = FILIPINO_ANIME_ALIASES[s.toLowerCase()];
+  return alias || s;
 }
 
 const ANILIST_ENDPOINT = 'https://graphql.anilist.co';
@@ -468,6 +531,262 @@ export class CatalogManager {
     const result = await this.queryAniList(query, { search: clean, page }, page);
     this.setCached(cacheKey, result, 2 * 60 * 1000);
     return result;
+  }
+
+  // --- Source-Verified Tagalog Dub & English Dub Discovery ---
+  // Strictly queries the user's active torrent sources and ONLY returns anime that
+  // actually have a matching Tagalog Dub or English Dub / Dual Audio torrent available.
+
+  async getSourceVerifiedDubCatalog(
+    providerManager: ProviderManager,
+    dubKind: 'tagalog-dub' | 'english-dub',
+    search = '',
+    page = 1
+  ): Promise<CatalogPageResult> {
+    const activeProviders = providerManager.listProviders().filter((p) => p.enabled);
+    if (activeProviders.length === 0) {
+      return {
+        items: [],
+        page,
+        hasNextPage: false,
+        emptyReason:
+          'No active torrent sources enabled. Connect or activate your sources in Torrent Browser → Sources to verify available dubs.',
+      };
+    }
+
+    const providerSig = activeProviders
+      .map((p) => p.id)
+      .sort()
+      .join(',');
+    const cleanSearch = search.trim();
+    const fullListCacheKey = `dub-verified:${dubKind}:${providerSig}:${cleanSearch.toLowerCase()}`;
+
+    // Build / retrieve the full verified candidate title list from active sources (cached 2 min)
+    let allVerifiedItems: CatalogItem[] | null = null;
+    const cachedFull = this.getCached(fullListCacheKey);
+    if (cachedFull) {
+      allVerifiedItems = cachedFull.items;
+    }
+
+    if (!allVerifiedItems) {
+      const queries =
+        dubKind === 'tagalog-dub'
+          ? cleanSearch
+            ? [`${cleanSearch} tagalog`, `${cleanSearch} tagalog dub`, `${cleanSearch} filipino`]
+            : ['tagalog dub', 'tagalog', 'filipino dub']
+          : cleanSearch
+            ? [`${cleanSearch} dub`, `${cleanSearch} dual audio`, `${cleanSearch} english dub`]
+            : ['english dub', 'dual audio', 'dubbed anime'];
+
+      const responses = await Promise.all(
+        queries.map((q) => providerManager.searchAll(q).catch(() => ({ query: q, results: [], providerErrors: [] })))
+      );
+
+      const seenResultIds = new Set<string>();
+      const matchingTorrents: TorrentSearchResult[] = [];
+      for (const resp of responses) {
+        for (const r of resp.results) {
+          if (seenResultIds.has(r.id)) continue;
+          seenResultIds.add(r.id);
+
+          const isMatch =
+            dubKind === 'tagalog-dub'
+              ? r.audioTag === 'tagalog'
+              : r.audioTag === 'dub' || r.audioTag === 'dual';
+          if (!isMatch) continue;
+
+          if (cleanSearch) {
+            const hay = r.title.toLowerCase();
+            const searchTokens = cleanSearch
+              .toLowerCase()
+              .split(/\s+/)
+              .filter((t) => t.length >= 2);
+            if (searchTokens.length > 0 && !searchTokens.every((tok) => hay.includes(tok))) {
+              continue;
+            }
+          }
+          matchingTorrents.push(r);
+        }
+      }
+
+      if (matchingTorrents.length === 0) {
+        const label = dubKind === 'tagalog-dub' ? 'Tagalog Dub' : 'English Dub';
+        const emptyResult: CatalogPageResult = {
+          items: [],
+          page,
+          hasNextPage: false,
+          emptyReason: cleanSearch
+            ? `No ${label} releases for "${cleanSearch}" were found in any of your active sources (${activeProviders.length} active).`
+            : `No ${label} anime releases were found in any of your active sources (${activeProviders.length} active). Add or activate more sources in Torrent Browser → Sources.`,
+        };
+        this.setCached(fullListCacheKey, emptyResult, 45 * 1000);
+        return emptyResult;
+      }
+
+      // Group matching torrents by clean extracted anime title, ranked by total seeders / count
+      const titleStats = new Map<
+        string,
+        { displayTitle: string; count: number; maxSeeders: number; sampleTorrent: TorrentSearchResult }
+      >();
+
+      for (const t of matchingTorrents) {
+        const extracted = extractAnimeNameFromTorrent(t.title);
+        if (!extracted || extracted.length < 2) continue;
+        const norm = extracted.toLowerCase();
+        const existing = titleStats.get(norm);
+        const seeds = t.seeders ?? 0;
+        if (existing) {
+          existing.count += 1;
+          if (seeds > existing.maxSeeders) {
+            existing.maxSeeders = seeds;
+            existing.sampleTorrent = t;
+          }
+        } else {
+          titleStats.set(norm, {
+            displayTitle: extracted,
+            count: 1,
+            maxSeeders: seeds,
+            sampleTorrent: t,
+          });
+        }
+      }
+
+      const rankedTitles = Array.from(titleStats.values())
+        .sort((a, b) => b.maxSeeders - a.maxSeeders || b.count - a.count)
+        .slice(0, 18); // Cap AniList lookups cleanly inside rate-limit budget
+
+      // Resolve extracted titles against AniList in 1 single batched aliased GraphQL query
+      const resolvedItems: CatalogItem[] = [];
+      const seenAnilistIds = new Set<string>();
+
+      if (rankedTitles.length > 0) {
+        try {
+          const aliasFields = rankedTitles
+            .map(
+              (entry, idx) =>
+                `m${idx}: Page(page: 1, perPage: 1) { media(type: ANIME, isAdult: false, search: ${JSON.stringify(entry.displayTitle)}, sort: SEARCH_MATCH) { ${ANILIST_MEDIA_FIELDS} } }`
+            )
+            .join('\n');
+          const res = await fetch(ANILIST_ENDPOINT, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ query: `query { ${aliasFields} }` }),
+            signal: AbortSignal.timeout(12000),
+          });
+          const json = (await res.json()) as { data?: Record<string, { media?: any[] }> };
+          const dataObj = json.data ?? {};
+
+          for (let idx = 0; idx < rankedTitles.length; idx++) {
+            const entry = rankedTitles[idx];
+            const node = dataObj[`m${idx}`]?.media?.[0];
+            if (node?.id) {
+              const mapped = mapAniListNode(node);
+              // Verify the AniList match reasonably corresponds to the torrent title
+              // (prevents non-anime Hollywood movies like "Dune Dual Audio" from matching random anime!)
+              const candidateTitles = [
+                mapped.title,
+                node.title?.romaji,
+                node.title?.english,
+              ]
+                .filter(Boolean)
+                .map((x: string) => x.toLowerCase().replace(/[^a-z0-9\s]/g, ' '));
+              const queryWords = entry.displayTitle
+                .toLowerCase()
+                .replace(/[^a-z0-9\s]/g, ' ')
+                .split(/\s+/)
+                .filter((w) => w.length >= 3);
+              const matchesTitle =
+                queryWords.length === 0 ||
+                candidateTitles.some((ct) => {
+                  const hits = queryWords.filter((w) => ct.includes(w)).length;
+                  return hits >= Math.min(2, queryWords.length) || hits / queryWords.length >= 0.5;
+                });
+
+              if (matchesTitle && !seenAnilistIds.has(mapped.id)) {
+                seenAnilistIds.add(mapped.id);
+                resolvedItems.push({
+                  ...mapped,
+                  status: `${entry.count} ${dubKind === 'tagalog-dub' ? 'Tagalog Dub' : 'Eng Dub'} source${entry.count > 1 ? 's' : ''}`,
+                });
+              }
+            } else if (dubKind === 'tagalog-dub') {
+              // For Tagalog Dub, if a source genuinely carries a Tagalog Dub release that AniList didn't match,
+              // still expose it so real Tagalog Dub torrents are never hidden
+              resolvedItems.push({
+                id: `source-tagalog:${entry.sampleTorrent.id}`,
+                externalId: entry.sampleTorrent.id,
+                provider: 'anilist',
+                mediaType: 'anime',
+                title: entry.displayTitle,
+                coverImage: '',
+                description: `Available in ${entry.sampleTorrent.providerName}: ${entry.sampleTorrent.title}`,
+                episodes: null,
+                durationMin: null,
+                score: null,
+                year: null,
+                status: `${entry.count} Tagalog Dub source${entry.count > 1 ? 's' : ''}`,
+                format: entry.sampleTorrent.quality || 'DUB',
+                genres: ['Tagalog Dub'],
+                nextAiringEpisode: null,
+              });
+            }
+          }
+        } catch {
+          // If AniList is temporarily unreachable, fall back to clean source-verified cards
+          for (const entry of rankedTitles) {
+            resolvedItems.push({
+              id: `source-${dubKind}:${entry.sampleTorrent.id}`,
+              externalId: entry.sampleTorrent.id,
+              provider: 'anilist',
+              mediaType: 'anime',
+              title: entry.displayTitle,
+              coverImage: '',
+              description: `Available in ${entry.sampleTorrent.providerName}: ${entry.sampleTorrent.title}`,
+              episodes: null,
+              durationMin: null,
+              score: null,
+              year: null,
+              status: `${entry.count} source${entry.count > 1 ? 's' : ''}`,
+              format: entry.sampleTorrent.quality || 'DUB',
+              genres: [dubKind === 'tagalog-dub' ? 'Tagalog Dub' : 'English Dub'],
+              nextAiringEpisode: null,
+            });
+          }
+        }
+      }
+
+      allVerifiedItems = resolvedItems;
+      const label = dubKind === 'tagalog-dub' ? 'Tagalog Dub' : 'English Dub';
+      this.setCached(
+        fullListCacheKey,
+        {
+          items: allVerifiedItems,
+          page: 1,
+          hasNextPage: false,
+          emptyReason:
+            allVerifiedItems.length === 0
+              ? `No ${label} anime releases matched across your active sources (${activeProviders.length} active).`
+              : undefined,
+        },
+        2 * 60 * 1000
+      );
+    }
+
+    const pageSize = 20;
+    const start = (page - 1) * pageSize;
+    const paged = allVerifiedItems.slice(start, start + pageSize);
+    const label = dubKind === 'tagalog-dub' ? 'Tagalog Dub' : 'English Dub';
+    return {
+      items: paged,
+      page,
+      hasNextPage: start + pageSize < allVerifiedItems.length,
+      emptyReason:
+        allVerifiedItems.length === 0
+          ? cleanSearch
+            ? `No ${label} anime for "${cleanSearch}" found across your active sources.`
+            : `No ${label} anime found in any of your active Torrent Sources right now.`
+          : undefined,
+    };
   }
 
   // --- Movies & TV (Uses TMDB when key is set, otherwise zero-API-key Cinemeta!) ---

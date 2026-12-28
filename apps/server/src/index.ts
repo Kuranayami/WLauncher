@@ -284,15 +284,19 @@ async function main() {
     const query = req.query as { category?: string; q?: string; page?: string };
     const page = Math.max(1, Number(query.page || 1) || 1);
     try {
+      if (query.category === 'tagalog-dub' || query.category === 'english-dub') {
+        return await catalogManager.getSourceVerifiedDubCatalog(
+          providerManager,
+          query.category,
+          query.q || '',
+          page
+        );
+      }
       if (query.q && query.q.trim()) {
         return await catalogManager.searchAnime(query.q, page);
       }
       const cat =
-        query.category === 'airing' ||
-        query.category === 'movies' ||
-        query.category === 'top' ||
-        query.category === 'tagalog-dub' ||
-        query.category === 'english-dub'
+        query.category === 'airing' || query.category === 'movies' || query.category === 'top'
           ? query.category
           : 'trending';
       return await catalogManager.getAnimeCatalog(cat, page);

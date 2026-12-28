@@ -201,7 +201,7 @@ video::cue {
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
@@ -212,7 +212,7 @@ video::cue {
   }
   100% {
     opacity: 1;
-    transform: scale(1) translateY(0);
+    transform: none;
   }
 }
 
@@ -226,15 +226,15 @@ video::cue {
 }
 
 .wl-animate-page {
-  animation: wlPageEnter 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: wlPageEnter 0.2s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .wl-animate-modal {
-  animation: wlModalEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: wlModalEnter 0.18s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .wl-animate-fade {
-  animation: wlFadeIn 0.16s ease-out both;
+  animation: wlFadeIn 0.16s ease-out backwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
