@@ -528,6 +528,68 @@ async function main() {
     return tunnelManager.setCustomUrl(body?.url ?? null);
   });
 
+  // --- WebRTC STUN / Optional Custom TURN Relay Config ---
+  const ICE_CONFIG_PATH = path.join(DATA_DIR, 'ice.json');
+  const DEFAULT_STUN_SERVERS: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+  ];
+
+  const loadCustomTurnServers = (): Array<{ urls: string | string[]; username?: string; credential?: string }> => {
+    try {
+      if (process.env.WLAUNCHER_ICE_SERVERS) {
+        const parsed = JSON.parse(process.env.WLAUNCHER_ICE_SERVERS);
+        if (Array.isArray(parsed)) return parsed;
+      }
+      if (fs.existsSync(ICE_CONFIG_PATH)) {
+        const parsed = JSON.parse(fs.readFileSync(ICE_CONFIG_PATH, 'utf-8'));
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore invalid config
+    }
+    return [];
+  };
+
+  app.get('/api/webrtc/ice', async () => {
+    const custom = loadCustomTurnServers();
+    return {
+      iceServers: [...DEFAULT_STUN_SERVERS, ...custom],
+      hasTurn: custom.some((s) => {
+        const list = Array.isArray(s.urls) ? s.urls : [s.urls];
+        return list.some((u) => /^turns?:/i.test(String(u)));
+      }),
+    };
+  });
+
+  app.post('/api/host/ice', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the localhost host can configure TURN relay settings.' });
+    }
+    const body = req.body as { urls?: string; username?: string; credential?: string; clear?: boolean };
+    if (body?.clear || !body?.urls?.trim()) {
+      fs.rmSync(ICE_CONFIG_PATH, { force: true });
+      return { iceServers: DEFAULT_STUN_SERVERS, hasTurn: false };
+    }
+    const urls = body.urls
+      .split(/[\n,]+/)
+      .map((u) => u.trim())
+      .filter((u) => /^(turns?|stun):/i.test(u));
+    if (urls.length === 0) {
+      return reply.code(400).send({ error: 'Enter a valid turn:, turns:, or stun: URL.' });
+    }
+    const entry: { urls: string[]; username?: string; credential?: string } = { urls };
+    if (body.username?.trim()) entry.username = body.username.trim();
+    if (body.credential?.trim()) entry.credential = body.credential.trim();
+    fs.writeFileSync(ICE_CONFIG_PATH, JSON.stringify([entry], null, 2), 'utf-8');
+    return {
+      iceServers: [...DEFAULT_STUN_SERVERS, entry],
+      hasTurn: urls.some((u) => /^turns?:/i.test(u)),
+    };
+  });
+
   // --- Serve built Web SPA on the same single port when built ---
 
   if (fs.existsSync(WEB_DIST_DIR)) {

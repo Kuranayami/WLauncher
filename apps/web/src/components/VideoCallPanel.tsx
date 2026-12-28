@@ -4,17 +4,20 @@ import {
   ChevronUp,
   HeadphoneOff,
   Headphones,
+  Loader2,
   Mic,
   MicOff,
   MonitorUp,
   PhoneCall,
   PhoneOff,
+  RefreshCw,
   Video,
   VideoOff,
   Volume2,
   Waves,
 } from 'lucide-react';
 import type { RoomMember } from '@wlauncher/shared';
+import type { PeerConnectionStatus } from '../hooks/useWebRTC';
 
 interface PeerTileProps {
   member: RoomMember;
@@ -23,30 +26,80 @@ interface PeerTileProps {
   isSpeaking: boolean;
   deafened: boolean;
   compact: boolean;
+  connectionState?: PeerConnectionStatus;
+  onAudioBlocked?: () => void;
+  audioUnlockSeq?: number;
 }
 
-function PeerTile({ member, stream, isSelf, isSpeaking, deafened, compact }: PeerTileProps) {
+function PeerTile({
+  member,
+  stream,
+  isSelf,
+  isSpeaking,
+  deafened,
+  compact,
+  connectionState,
+  onAudioBlocked,
+  audioUnlockSeq,
+}: PeerTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [peerVolume, setPeerVolume] = useState(1);
+  const [, setTrackRevision] = useState(0);
+
+  // Re-render immediately if a remote track unmutes/mutes/ends after initial attach
+  useEffect(() => {
+    if (!stream) return;
+    const bump = () => setTrackRevision((n) => n + 1);
+    const tracks = stream.getTracks();
+    tracks.forEach((t) => {
+      t.addEventListener('unmute', bump);
+      t.addEventListener('mute', bump);
+      t.addEventListener('ended', bump);
+    });
+    stream.addEventListener('addtrack', bump);
+    stream.addEventListener('removetrack', bump);
+    return () => {
+      tracks.forEach((t) => {
+        t.removeEventListener('unmute', bump);
+        t.removeEventListener('mute', bump);
+        t.removeEventListener('ended', bump);
+      });
+      stream.removeEventListener('addtrack', bump);
+      stream.removeEventListener('removetrack', bump);
+    };
+  }, [stream]);
 
   const hasLiveVideo = Boolean(
-    stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
+    stream &&
+      stream
+        .getVideoTracks()
+        .some((t) => t.readyState === 'live' && t.enabled && (isSelf || !t.muted))
   );
 
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.srcObject = hasLiveVideo ? stream : null;
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (hasLiveVideo && stream) {
+      if (vid.srcObject !== stream) vid.srcObject = stream;
+      vid.play().catch(() => {});
+    } else {
+      vid.srcObject = null;
     }
   }, [stream, hasLiveVideo]);
 
   useEffect(() => {
-    if (audioRef.current && !isSelf) {
-      audioRef.current.srcObject = stream;
-      audioRef.current.volume = deafened ? 0 : peerVolume;
-      audioRef.current.muted = deafened;
+    const aud = audioRef.current;
+    if (!aud || isSelf) return;
+    if (aud.srcObject !== stream) aud.srcObject = stream;
+    aud.volume = deafened ? 0 : peerVolume;
+    aud.muted = deafened;
+    if (stream && !deafened && stream.getAudioTracks().some((t) => t.readyState === 'live')) {
+      aud.play().catch(() => {
+        onAudioBlocked?.();
+      });
     }
-  }, [stream, isSelf, deafened, peerVolume]);
+  }, [stream, isSelf, deafened, peerVolume, audioUnlockSeq, onAudioBlocked]);
 
   return (
     <div
@@ -74,6 +127,24 @@ function PeerTile({ member, stream, isSelf, isSpeaking, deafened, compact }: Pee
           >
             {member.name[0]?.toUpperCase() || '?'}
           </div>
+        </div>
+      )}
+
+      {/* Connection status indicator for remote peers */}
+      {!isSelf && connectionState === 'connecting' && (
+        <div className="absolute top-1.5 left-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/75 text-[9px] font-semibold text-amber-300 border border-amber-500/30">
+          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+          Connecting
+        </div>
+      )}
+      {!isSelf && connectionState === 'failed' && (
+        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-rose-600/90 text-[9px] font-bold text-white">
+          Blocked (NAT)
+        </div>
+      )}
+      {!isSelf && connectionState === 'relay' && (
+        <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-cyan-600/75 text-[9px] font-semibold text-white">
+          Relay
         </div>
       )}
 
@@ -134,8 +205,10 @@ interface VideoCallPanelProps {
   localStream: MediaStream | null;
   remoteStreams: Record<string, MediaStream>;
   speakingPeers: Record<string, boolean>;
+  peerStates?: Record<string, PeerConnectionStatus>;
   onJoinCall: (withVideo: boolean) => void;
   onLeaveCall: () => void;
+  onRetryCalls?: () => void;
   onToggleMute: () => void;
   onToggleVideo: () => void;
   onToggleScreenShare: () => void;
@@ -157,8 +230,10 @@ export function VideoCallPanel({
   localStream,
   remoteStreams,
   speakingPeers,
+  peerStates = {},
   onJoinCall,
   onLeaveCall,
+  onRetryCalls,
   onToggleMute,
   onToggleVideo,
   onToggleScreenShare,
@@ -167,6 +242,9 @@ export function VideoCallPanel({
 }: VideoCallPanelProps) {
   const inCallMembers = members.filter((m) => m.inCall);
   const [stripCollapsed, setStripCollapsed] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [audioUnlockSeq, setAudioUnlockSeq] = useState(0);
+  const hasFailedPeer = Object.values(peerStates).some((s) => s === 'failed');
 
   return (
     <div
@@ -202,6 +280,23 @@ export function VideoCallPanel({
           {callError && (
             <span className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-md truncate">
               {callError}
+            </span>
+          )}
+          {inCall && audioBlocked && (
+            <button
+              type="button"
+              onClick={() => {
+                setAudioBlocked(false);
+                setAudioUnlockSeq((n) => n + 1);
+              }}
+              className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-500 text-black cursor-pointer animate-pulse"
+            >
+              Tap to Enable Call Audio
+            </button>
+          )}
+          {inCall && hasFailedPeer && (
+            <span className="text-[10px] text-rose-200 bg-rose-500/15 border border-rose-500/35 px-2 py-0.5 rounded-md">
+              P2P blocked — try Retry or add TURN in Share Link
             </span>
           )}
         </div>
@@ -296,6 +391,17 @@ export function VideoCallPanel({
                 <span className="hidden sm:inline">Ducking</span>
               </button>
 
+              {onRetryCalls && hasFailedPeer && (
+                <button
+                  type="button"
+                  onClick={onRetryCalls}
+                  title="Reconnect call"
+                  className="p-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 border border-amber-500/40 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={onLeaveCall}
@@ -332,6 +438,9 @@ export function VideoCallPanel({
                 isSpeaking={Boolean(speakingPeers[member.id])}
                 deafened={deafened}
                 compact={mode === 'strip'}
+                connectionState={isSelf ? undefined : peerStates[member.id]}
+                audioUnlockSeq={audioUnlockSeq}
+                onAudioBlocked={() => setAudioBlocked(true)}
               />
             );
           })}

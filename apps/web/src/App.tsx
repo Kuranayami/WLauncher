@@ -127,6 +127,7 @@ export default function App() {
   const {
     socket,
     connected,
+    connectionError,
     selfId,
     selfMember,
     serverInfo,
@@ -155,6 +156,7 @@ export default function App() {
 
   const rtc = useWebRTC({
     socket,
+    serverUrl,
     roomId: room?.id ?? null,
     selfId,
     members: room?.members ?? [],
@@ -310,6 +312,7 @@ export default function App() {
         <div className="flex-1 min-h-0 overflow-y-auto">
           <JoinScreen
             connected={connected}
+            connectionError={connectionError}
             serverUrl={serverUrl}
             serverInfo={serverInfo}
             rooms={rooms}
@@ -689,8 +692,10 @@ export default function App() {
                     localStream={rtc.localStream}
                     remoteStreams={rtc.remoteStreams}
                     speakingPeers={rtc.speakingPeers}
+                    peerStates={rtc.peerStates}
                     onJoinCall={(withVideo) => void rtc.joinCall(withVideo)}
                     onLeaveCall={rtc.leaveCall}
+                    onRetryCalls={rtc.retryCalls}
                     onToggleMute={rtc.toggleMute}
                     onToggleVideo={() => void rtc.toggleVideo()}
                     onToggleScreenShare={() => void rtc.toggleScreenShare()}
@@ -715,8 +720,10 @@ export default function App() {
                   localStream={rtc.localStream}
                   remoteStreams={rtc.remoteStreams}
                   speakingPeers={rtc.speakingPeers}
+                  peerStates={rtc.peerStates}
                   onJoinCall={(withVideo) => void rtc.joinCall(withVideo)}
                   onLeaveCall={rtc.leaveCall}
+                  onRetryCalls={rtc.retryCalls}
                   onToggleMute={rtc.toggleMute}
                   onToggleVideo={() => void rtc.toggleVideo()}
                   onToggleScreenShare={() => void rtc.toggleScreenShare()}

@@ -25,6 +25,7 @@ export function useRoom(serverUrl: string) {
   const socketRef = useRef<TypedSocket | null>(null);
   const [socket, setSocket] = useState<TypedSocket | null>(null);
   const [connected, setConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [selfId, setSelfId] = useState<string | null>(null);
   const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
@@ -53,15 +54,22 @@ export function useRoom(serverUrl: string) {
         setServerInfo(null);
       });
 
+    setConnectionError(null);
     const sock = createWLauncherSocket(serverUrl);
     socketRef.current = sock;
     setSocket(sock);
 
     sock.on('connect', () => {
       setConnected(true);
+      setConnectionError(null);
       setSelfId(sock.id ?? null);
       syncClock(sock);
       sock.emit('rooms:list', (list) => setRooms(list));
+    });
+
+    sock.on('connect_error', (err) => {
+      setConnected(false);
+      setConnectionError(err?.message || 'Unable to reach host server.');
     });
 
     sock.on('disconnect', () => {
@@ -297,6 +305,7 @@ export function useRoom(serverUrl: string) {
   return {
     socket,
     connected,
+    connectionError,
     selfId,
     selfMember,
     serverInfo,

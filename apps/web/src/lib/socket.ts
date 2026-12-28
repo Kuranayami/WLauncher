@@ -49,10 +49,13 @@ export function getRecentHostUrls(): string[] {
  * into its base server URL and optional roomId.
  */
 export function parseHostInviteInput(raw: string): { serverUrl: string; roomId?: string } {
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   if (!trimmed) return { serverUrl: '' };
   try {
-    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const isPrivateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed);
+    const normalized = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `${isPrivateHost ? 'http' : 'https'}://${trimmed}`;
     const u = new URL(normalized);
     const roomId = u.searchParams.get('room') || undefined;
     return { serverUrl: `${u.protocol}//${u.host}`, roomId };
@@ -82,11 +85,14 @@ export function resolveMediaUrl(url: string, serverBaseUrl?: string): string {
 
 export function createWLauncherSocket(serverBaseUrl?: string): TypedSocket {
   const base = getApiBaseUrl(serverBaseUrl);
+  // polling-first connects reliably through Cloudflare Quick Tunnels & mobile CGNAT, then auto-upgrades to WebSocket!
   return io(base || undefined, {
-    transports: ['websocket', 'polling'],
+    transports: ['polling', 'websocket'],
     autoConnect: true,
     reconnection: true,
     reconnectionAttempts: Infinity,
     reconnectionDelay: 1000,
+    reconnectionDelayMax: 5000,
+    timeout: 15000,
   });
 }

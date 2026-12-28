@@ -33,6 +33,7 @@ const AVATAR_COLORS = [
 
 interface JoinScreenProps {
   connected: boolean;
+  connectionError?: string | null;
   serverUrl: string;
   serverInfo: ServerInfo | null;
   rooms: RoomSummary[];
@@ -46,6 +47,7 @@ interface JoinScreenProps {
 
 export function JoinScreen({
   connected,
+  connectionError,
   serverUrl,
   serverInfo,
   rooms,
@@ -218,19 +220,44 @@ export function JoinScreen({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 text-xs mb-6 px-3 py-2 rounded-xl bg-white/[0.03] border border-white/5">
-              {connected ? (
-                <>
-                  <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span className="text-emerald-300 font-medium">
-                    {serverInfo?.hostIsLocalRequest ? 'Connected to your Localhost Host' : 'Connected to Host Server'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span className="text-amber-300">Connecting to server...</span>
-                </>
+            <div className="flex flex-col gap-1.5 text-xs mb-6 px-3 py-2.5 rounded-xl bg-white/[0.03] border border-white/5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {connected ? (
+                    <>
+                      <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span className="text-emerald-300 font-medium truncate">
+                        {serverInfo?.hostIsLocalRequest ? 'Connected to your Localhost Host' : 'Connected to Host Server'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span className="text-amber-300 font-medium truncate">
+                        {connectionError ? 'Cannot reach host link' : 'Connecting to server...'}
+                      </span>
+                    </>
+                  )}
+                </div>
+                {!connected && serverUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftServerUrl(serverUrl);
+                      setShowServerInput(true);
+                    }}
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-white shrink-0 cursor-pointer"
+                  >
+                    Change Link
+                  </button>
+                )}
+              </div>
+              {!connected && connectionError && (
+                <p className="text-[11px] text-amber-200/80 leading-snug">
+                  {serverUrl
+                    ? 'The saved Cloudflare / host link may have expired or restarted. Ask the host for their latest Invite Link or scan their QR code.'
+                    : 'Make sure the WLauncher host server is running.'}
+                </p>
               )}
             </div>
 

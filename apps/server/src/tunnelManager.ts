@@ -99,27 +99,31 @@ export class TunnelManager {
     this.stop();
 
     return new Promise((resolve) => {
+      // Use --protocol http2 so residential/mobile ISPs that throttle/block UDP QUIC (7844) connect reliably!
       const child = spawn(
         this.cloudflaredPath!,
-        ['tunnel', '--url', `http://127.0.0.1:${this.port}`, '--no-autoupdate'],
+        ['tunnel', '--url', `http://127.0.0.1:${this.port}`, '--protocol', 'http2', '--no-autoupdate'],
         { windowsHide: true }
       );
       this.proc = child;
       this.provider = 'cloudflared';
 
       let settled = false;
+      let registeredTimer: ReturnType<typeof setTimeout> | null = null;
       const finish = async () => {
         if (settled) return;
         settled = true;
+        clearTimeout(timeout);
+        if (registeredTimer) clearTimeout(registeredTimer);
         resolve(await this.getStatus());
       };
 
       const timeout = setTimeout(() => {
         if (!this.publicUrl) {
-          this.lastError = 'Timed out waiting for Cloudflare Quick Tunnel URL.';
+          this.lastError = 'Timed out waiting for Cloudflare Quick Tunnel URL. Check your internet connection and retry.';
         }
         void finish();
-      }, 15000);
+      }, 25000);
 
       const handleChunk = (chunk: Buffer) => {
         const text = chunk.toString('utf-8');
@@ -127,7 +131,14 @@ export class TunnelManager {
         if (match && !this.publicUrl) {
           this.publicUrl = match[0];
           this.lastError = undefined;
-          clearTimeout(timeout);
+          // Wait briefly for Cloudflare edge registration before returning the shareable link
+          if (!registeredTimer) {
+            registeredTimer = setTimeout(() => {
+              void finish();
+            }, 4500);
+          }
+        }
+        if (this.publicUrl && /Registered tunnel connection/i.test(text)) {
           void finish();
         }
       };
@@ -144,7 +155,6 @@ export class TunnelManager {
           this.publicUrl = null;
           this.provider = 'none';
         }
-        clearTimeout(timeout);
         void finish();
       });
 
@@ -153,7 +163,6 @@ export class TunnelManager {
         this.proc = null;
         this.publicUrl = null;
         this.provider = 'none';
-        clearTimeout(timeout);
         void finish();
       });
     });

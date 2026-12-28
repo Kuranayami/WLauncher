@@ -43,18 +43,56 @@ export function ShareModal({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [customUrl, setCustomUrl] = useState('');
   const [passcodeInput, setPasscodeInput] = useState('');
+  const [hasTurn, setHasTurn] = useState(false);
+  const [turnOpen, setTurnOpen] = useState(false);
+  const [turnUrls, setTurnUrls] = useState('');
+  const [turnUser, setTurnUser] = useState('');
+  const [turnPass, setTurnPass] = useState('');
+  const [turnMsg, setTurnMsg] = useState<string | null>(null);
 
   const base = getApiBaseUrl(serverUrl);
 
   const fetchStatus = async () => {
     try {
-      const res = await fetch(`${base}/api/tunnel/status`);
-      if (res.ok) {
-        const data: TunnelStatus = await res.json();
+      const [tunnelRes, iceRes] = await Promise.all([
+        fetch(`${base}/api/tunnel/status`),
+        fetch(`${base}/api/webrtc/ice`),
+      ]);
+      if (tunnelRes.ok) {
+        const data: TunnelStatus = await tunnelRes.json();
         setStatus(data);
+      }
+      if (iceRes.ok) {
+        const ice = (await iceRes.json()) as { hasTurn?: boolean };
+        setHasTurn(Boolean(ice.hasTurn));
       }
     } catch {
       // ignore
+    }
+  };
+
+  const handleSaveTurn = async (clear = false) => {
+    setTurnMsg(null);
+    const res = await fetch(`${base}/api/host/ice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(
+        clear ? { clear: true } : { urls: turnUrls.trim(), username: turnUser.trim(), credential: turnPass.trim() }
+      ),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setTurnMsg(data.error || 'Could not save TURN relay.');
+      return;
+    }
+    setHasTurn(Boolean(data.hasTurn));
+    if (clear) {
+      setTurnUrls('');
+      setTurnUser('');
+      setTurnPass('');
+      setTurnMsg('Cleared custom TURN relay.');
+    } else {
+      setTurnMsg('TURN relay saved! Have friends rejoin the call.');
     }
   };
 
@@ -223,6 +261,84 @@ export function ShareModal({
               </div>
             )}
           </div>
+
+          {/* Optional TURN Relay for Mobile Data / Strict NAT Voice & Video Calls */}
+          {isLocalHost && (
+            <div className="p-3.5 rounded-xl bg-[#0b0d14] border border-white/10 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setTurnOpen((v) => !v)}
+                className="w-full flex items-center justify-between text-left cursor-pointer"
+              >
+                <div className="flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-cyan-400" />
+                  <span className="text-xs font-semibold text-white">
+                    Call Relay / TURN (for Mobile Data &amp; Strict Wi-Fi)
+                  </span>
+                </div>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    hasTurn
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                      : 'bg-white/5 text-slate-400'
+                  }`}
+                >
+                  {hasTurn ? 'Relay Active' : turnOpen ? 'Hide' : 'Configure'}
+                </span>
+              </button>
+              {turnOpen && (
+                <div className="space-y-2 pt-1">
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    If voice/camera fails when one friend is on mobile data (CGNAT), paste free TURN credentials (e.g. from Metered.ca, ExpressTurn, or Cloudflare Realtime TURN).
+                  </p>
+                  <input
+                    type="text"
+                    value={turnUrls}
+                    onChange={(e) => setTurnUrls(e.target.value)}
+                    placeholder="turn:global.relay.metered.ca:80, turns:global.relay.metered.ca:443"
+                    className="w-full bg-[#121521] border border-white/10 rounded-lg px-2.5 py-1.5 text-[11px] text-white outline-none font-mono"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={turnUser}
+                      onChange={(e) => setTurnUser(e.target.value)}
+                      placeholder="Username"
+                      className="bg-[#121521] border border-white/10 rounded-lg px-2.5 py-1.5 text-[11px] text-white outline-none"
+                    />
+                    <input
+                      type="password"
+                      value={turnPass}
+                      onChange={(e) => setTurnPass(e.target.value)}
+                      placeholder="Credential / Password"
+                      className="bg-[#121521] border border-white/10 rounded-lg px-2.5 py-1.5 text-[11px] text-white outline-none"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-emerald-300">{turnMsg}</span>
+                    <div className="flex items-center gap-1.5">
+                      {hasTurn && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveTurn(true)}
+                          className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-[11px] text-rose-300 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveTurn(false)}
+                        className="px-3 py-1 rounded-lg wl-btn-accent text-[11px] font-bold cursor-pointer"
+                      >
+                        Save Relay
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* QR Code + Same-WiFi LAN Links */}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
