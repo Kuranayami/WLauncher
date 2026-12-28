@@ -34,6 +34,10 @@ export function useRoom(serverUrl: string) {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
 
+  const roomRef = useRef<RoomState | null>(null);
+  roomRef.current = room;
+  const lastJoinedRef = useRef<{ roomId: string; profile: UserProfile; passcode?: string } | null>(null);
+
   const syncClock = useCallback((sock: TypedSocket) => {
     const sent = Date.now();
     sock.emit('clock:ping', sent, (serverNowMs, originalSent) => {
@@ -65,6 +69,30 @@ export function useRoom(serverUrl: string) {
       setSelfId(sock.id ?? null);
       syncClock(sock);
       sock.emit('rooms:list', (list) => setRooms(list));
+
+      // Seamless recovery after a Wi-Fi blip or tunnel reconnect:
+      // Server removed our old socket.id on disconnect, so re-join our active room automatically!
+      const prevJoin = lastJoinedRef.current;
+      if (roomRef.current && prevJoin) {
+        sock.emit(
+          'room:join',
+          {
+            roomId: prevJoin.roomId,
+            name: prevJoin.profile.name,
+            avatarColor: prevJoin.profile.avatarColor,
+            passcode: prevJoin.passcode,
+          },
+          (res) => {
+            if (res.ok && res.room) {
+              setSelfId(res.selfId ?? sock.id ?? null);
+              setRoom(res.room);
+              if (res.serverTimeMs) {
+                setClockOffsetMs(res.serverTimeMs - Date.now());
+              }
+            }
+          }
+        );
+      }
     });
 
     sock.on('connect_error', (err) => {
@@ -79,6 +107,9 @@ export function useRoom(serverUrl: string) {
     sock.on('rooms:updated', (list) => setRooms(list));
 
     sock.on('room:deleted', ({ roomId }) => {
+      if (lastJoinedRef.current?.roomId === roomId) {
+        lastJoinedRef.current = null;
+      }
       setRoom((prev) => (prev && prev.id === roomId ? null : prev));
       setErrorBanner('The room was deleted by the host.');
       setTimeout(() => setErrorBanner(null), 4500);
@@ -164,7 +195,18 @@ export function useRoom(serverUrl: string) {
       return new Promise((resolve) => {
         const sock = socketRef.current;
         if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
-        sock.emit('profile:update', { name: profile.name, avatarColor: profile.avatarColor }, (res) => resolve(res));
+        sock.emit('profile:update', { name: profile.name, avatarColor: profile.avatarColor }, (res) => {
+          if (res.ok && lastJoinedRef.current) {
+            lastJoinedRef.current = {
+              ...lastJoinedRef.current,
+              profile: {
+                name: res.name || profile.name,
+                avatarColor: res.avatarColor || profile.avatarColor,
+              },
+            };
+          }
+          resolve(res);
+        });
       });
     },
     []
@@ -180,6 +222,7 @@ export function useRoom(serverUrl: string) {
           { roomId, name: profile.name, avatarColor: profile.avatarColor, passcode },
           (res) => {
             if (res.ok && res.room) {
+              lastJoinedRef.current = { roomId, profile, passcode };
               setSelfId(res.selfId ?? sock.id ?? null);
               setRoom(res.room);
               if (res.serverTimeMs) {
@@ -197,6 +240,7 @@ export function useRoom(serverUrl: string) {
   );
 
   const leaveRoom = useCallback(() => {
+    lastJoinedRef.current = null;
     const sock = socketRef.current;
     if (sock && room) {
       sock.emit('room:leave', room.id);

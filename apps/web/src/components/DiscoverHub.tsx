@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   BookmarkCheck,
@@ -7,8 +7,10 @@ import {
   Film,
   Flame,
   KeyRound,
+  Languages,
   Loader2,
   Magnet,
+  Mic,
   Play,
   Search,
   Sparkles,
@@ -19,16 +21,37 @@ import {
 import type { CatalogItem, WatchlistEntry } from '@wlauncher/shared';
 import { getApiBaseUrl } from '../lib/socket';
 
-type DiscoverTab = 'trending' | 'airing' | 'movies' | 'top' | 'tmdb-movie' | 'tmdb-tv';
+type DiscoverTab =
+  | 'trending'
+  | 'airing'
+  | 'tagalog-dub'
+  | 'english-dub'
+  | 'movies'
+  | 'top'
+  | 'tmdb-movie'
+  | 'tmdb-tv';
+
+export type DiscoverAudioPref = 'all' | 'sub' | 'dub' | 'tagalog' | 'dual';
 
 interface DiscoverHubProps {
   serverUrl: string;
   isLocalHost: boolean;
   watchlist: WatchlistEntry[];
   onRefreshWatchlist: () => void;
-  onOpenTorrentsWithTitle: (title: string) => void;
+  onOpenTorrentsWithTitle: (title: string, audioPref?: DiscoverAudioPref) => void;
   onOpenLocalMediaPicker: () => void;
 }
+
+const HERO_BADGE_LABELS: Record<DiscoverTab, string> = {
+  trending: 'Trending #1',
+  airing: 'Airing Now #1',
+  'tagalog-dub': 'Tagalog Dub Pick',
+  'english-dub': 'English Dub Pick',
+  movies: 'Top Anime Movie',
+  top: 'Top Rated #1',
+  'tmdb-movie': 'Featured Movie',
+  'tmdb-tv': 'Featured Series',
+};
 
 export function DiscoverHub({
   serverUrl,
@@ -55,13 +78,27 @@ export function DiscoverHub({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
   const isFetchingRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const base = getApiBaseUrl(serverUrl);
-  const watchlistMap = new Map(watchlist.map((w) => [w.item.id, w]));
+  const watchlistMap = useMemo(() => new Map(watchlist.map((w) => [w.item.id, w])), [watchlist]);
+
+  const activeAudioPref: DiscoverAudioPref =
+    tab === 'tagalog-dub' ? 'tagalog' : tab === 'english-dub' ? 'dub' : 'all';
 
   const fetchPage = useCallback(
     async (activeTab: DiscoverTab, searchStr: string, pageNum: number, append: boolean) => {
       if (isFetchingRef.current && append) return;
+
+      // Cancel any in-flight request when switching tabs or submitting a new search
+      if (!append && abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const reqSeq = ++requestSeqRef.current;
+
       isFetchingRef.current = true;
       if (append) setLoadingMore(true);
       else setLoading(true);
@@ -77,8 +114,9 @@ export function DiscoverHub({
           const type = activeTab === 'tmdb-movie' ? 'movie' : 'tv';
           const qs = new URLSearchParams({ type, page: String(pageNum) });
           if (searchStr.trim()) qs.set('q', searchStr.trim());
-          const res = await fetch(`${base}/api/catalog/tmdb?${qs.toString()}`);
+          const res = await fetch(`${base}/api/catalog/tmdb?${qs.toString()}`, { signal: controller.signal });
           const data = await res.json();
+          if (reqSeq !== requestSeqRef.current) return;
           if (data.needsApiKey) {
             setNeedsTmdbKey(true);
             setItems([]);
@@ -86,7 +124,7 @@ export function DiscoverHub({
             return;
           }
           if (!res.ok) {
-            setError(data.error || 'Failed to load TMDB catalog.');
+            setError(data.error || 'Failed to load catalog.');
             if (!append) setItems([]);
             setHasNextPage(false);
             return;
@@ -96,8 +134,9 @@ export function DiscoverHub({
         } else {
           const qs = new URLSearchParams({ category: activeTab, page: String(pageNum) });
           if (searchStr.trim()) qs.set('q', searchStr.trim());
-          const res = await fetch(`${base}/api/catalog/anime?${qs.toString()}`);
+          const res = await fetch(`${base}/api/catalog/anime?${qs.toString()}`, { signal: controller.signal });
           const data = await res.json();
+          if (reqSeq !== requestSeqRef.current) return;
           if (!res.ok) {
             setError(data.error || 'Failed to load AniList catalog.');
             if (!append) setItems([]);
@@ -108,6 +147,8 @@ export function DiscoverHub({
           nextAvailable = Boolean(data.hasNextPage ?? fetchedItems.length >= 15);
         }
 
+        if (reqSeq !== requestSeqRef.current) return;
+
         setItems((prev) => {
           if (!append) return fetchedItems;
           const seen = new Set(prev.map((x) => x.id));
@@ -116,17 +157,36 @@ export function DiscoverHub({
         });
         setPage(pageNum);
         setHasNextPage(nextAvailable && fetchedItems.length > 0);
-      } catch {
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || reqSeq !== requestSeqRef.current) return;
         setError('Could not reach catalog API.');
         if (!append) setItems([]);
       } finally {
-        isFetchingRef.current = false;
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqSeq === requestSeqRef.current) {
+          isFetchingRef.current = false;
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [base]
   );
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  // Close detail modal on Escape
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelected(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selected]);
 
   // Reset & load page 1 whenever tab or search query changes
   useEffect(() => {
@@ -177,35 +237,46 @@ export function DiscoverHub({
   };
 
   const toggleWatchlist = async (item: CatalogItem, status: 'watching' | 'plan' | 'completed' = 'watching') => {
+    if (!isLocalHost) return;
     const existing = watchlistMap.get(item.id);
-    if (existing) {
-      await fetch(`${base}/api/watchlist/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-    } else {
-      await fetch(`${base}/api/watchlist`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ item, status, watchedEpisodes: 0 }),
-      });
+    try {
+      const res = existing
+        ? await fetch(`${base}/api/watchlist/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
+        : await fetch(`${base}/api/watchlist`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ item, status, watchedEpisodes: 0 }),
+          });
+      if (res.ok) {
+        onRefreshWatchlist();
+      }
+    } catch {
+      // ignore transient network errors
     }
-    onRefreshWatchlist();
   };
 
   const hero = !submittedQuery && items.length > 0 ? items[0] : null;
+  const dubBadgeLabel =
+    tab === 'tagalog-dub' ? 'TAGALOG DUB' : tab === 'english-dub' ? 'ENG DUB' : null;
 
   return (
     <div
       ref={scrollContainerRef}
-      className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-6"
+      className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-6 wl-animate-page"
     >
       {/* Top Search + Category Bar */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-extrabold tracking-tight text-white flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-violet-400" />
-            Discover Anime & Movies
+            <Sparkles className="w-5 h-5 wl-accent-text" />
+            Discover Anime &amp; Movies
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Anime, Movies &amp; TV ready out of the box (no API key needed) · Scroll to auto-load more
+            {tab === 'tagalog-dub'
+              ? 'Popular Tagalog-dubbed anime · Click Watch to auto-filter Tagalog Dub torrents'
+              : tab === 'english-dub'
+                ? 'Popular English-dubbed anime · Click Watch to auto-filter Eng Dub torrents'
+                : 'Anime, Movies & TV ready out of the box (no API key needed) · Scroll to auto-load more'}
           </p>
         </div>
 
@@ -228,9 +299,13 @@ export function DiscoverHub({
               placeholder={
                 tab.startsWith('tmdb')
                   ? 'Search movies or TV series...'
-                  : 'Search anime (e.g. Frieren, One Piece, Solo Leveling)...'
+                  : tab === 'tagalog-dub'
+                    ? 'Search anime to stream in Tagalog Dub...'
+                    : tab === 'english-dub'
+                      ? 'Search anime to stream in English Dub...'
+                      : 'Search anime (e.g. Frieren, One Piece, Solo Leveling)...'
               }
-              className="w-full bg-[#111524]/90 border border-white/10 focus:border-violet-500 rounded-xl pl-10 pr-3 py-2.5 text-xs text-white placeholder:text-slate-500 outline-none transition"
+              className="w-full wl-bg-input border focus:border-white/30 rounded-xl pl-10 pr-3 py-2.5 text-xs text-white placeholder:text-slate-500 outline-none transition"
             />
           </div>
           <button
@@ -247,6 +322,8 @@ export function DiscoverHub({
         {[
           { id: 'trending', label: 'Trending Anime', icon: Flame },
           { id: 'airing', label: 'Airing Now', icon: Tv },
+          { id: 'tagalog-dub', label: 'Tagalog Dub', icon: Languages },
+          { id: 'english-dub', label: 'English Dub', icon: Mic },
           { id: 'movies', label: 'Anime Movies', icon: Film },
           { id: 'top', label: 'Top Rated', icon: Star },
           { id: 'tmdb-movie', label: 'Movies', icon: Clapperboard },
@@ -264,7 +341,7 @@ export function DiscoverHub({
                   : 'wl-bg-panel text-slate-400 hover:text-white hover:border-white/20'
               }`}
             >
-              <Icon className={`w-3.5 h-3.5 ${active ? 'text-cyan-300' : ''}`} />
+              <Icon className={`w-3.5 h-3.5 ${active ? 'wl-accent-text' : ''}`} />
               {label}
             </button>
           );
@@ -275,7 +352,7 @@ export function DiscoverHub({
       {hero && !loading && (
         <div
           onClick={() => setSelected(hero)}
-          className="relative rounded-3xl overflow-hidden border border-white/10 bg-[#111524] min-h-64 flex items-end shadow-2xl shadow-black/50 cursor-pointer group"
+          className="relative rounded-3xl overflow-hidden border border-white/10 wl-bg-panel min-h-64 flex items-end shadow-2xl shadow-black/50 cursor-pointer group"
         >
           {(hero.bannerImage || hero.coverImage) && (
             <img
@@ -289,7 +366,7 @@ export function DiscoverHub({
           <div className="relative p-6 lg:p-7 max-w-2xl space-y-3">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full wl-btn-accent shadow">
-                Trending #1
+                {HERO_BADGE_LABELS[tab]}
               </span>
               {hero.score && (
                 <span className="text-xs font-semibold text-amber-300 bg-black/50 backdrop-blur px-2 py-0.5 rounded-full border border-white/10 flex items-center gap-1">
@@ -322,11 +399,15 @@ export function DiscoverHub({
             >
               <button
                 type="button"
-                onClick={() => onOpenTorrentsWithTitle(hero.title)}
+                onClick={() => onOpenTorrentsWithTitle(hero.title, activeAudioPref)}
                 className="px-4 py-2.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <Magnet className="w-3.5 h-3.5" />
-                Find Torrent &amp; Stream
+                {tab === 'tagalog-dub'
+                  ? 'Find Tagalog Dub & Stream'
+                  : tab === 'english-dub'
+                    ? 'Find English Dub & Stream'
+                    : 'Find Torrent & Stream'}
               </button>
               <button
                 type="button"
@@ -336,23 +417,25 @@ export function DiscoverHub({
                 <Play className="w-3.5 h-3.5 fill-current" />
                 Play Local File
               </button>
-              <button
-                type="button"
-                onClick={() => void toggleWatchlist(hero)}
-                className="px-3.5 py-2.5 rounded-xl bg-black/45 hover:bg-white/15 border border-white/10 text-xs font-medium text-slate-100 flex items-center gap-1.5 backdrop-blur cursor-pointer transition"
-              >
-                {watchlistMap.has(hero.id) ? (
-                  <>
-                    <BookmarkCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    Saved
-                  </>
-                ) : (
-                  <>
-                    <Bookmark className="w-3.5 h-3.5" />
-                    Watchlist
-                  </>
-                )}
-              </button>
+              {isLocalHost && (
+                <button
+                  type="button"
+                  onClick={() => void toggleWatchlist(hero)}
+                  className="px-3.5 py-2.5 rounded-xl bg-black/45 hover:bg-white/15 border border-white/10 text-xs font-medium text-slate-100 flex items-center gap-1.5 backdrop-blur cursor-pointer transition"
+                >
+                  {watchlistMap.has(hero.id) ? (
+                    <>
+                      <BookmarkCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      Saved
+                    </>
+                  ) : (
+                    <>
+                      <Bookmark className="w-3.5 h-3.5" />
+                      Watchlist
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -360,11 +443,11 @@ export function DiscoverHub({
 
       {/* TMDB API Key Prompt */}
       {needsTmdbKey && (
-        <div className="p-6 rounded-2xl bg-[#111524] border border-cyan-500/30 max-w-lg mx-auto text-center space-y-3 shadow-xl">
-          <KeyRound className="w-8 h-8 text-cyan-400 mx-auto" />
+        <div className="p-6 rounded-2xl wl-bg-panel border max-w-lg mx-auto text-center space-y-3 shadow-xl">
+          <KeyRound className="w-8 h-8 wl-accent-text mx-auto" />
           <h3 className="text-sm font-bold text-white">Connect Free TMDB API Key</h3>
           <p className="text-xs text-slate-400 leading-relaxed">
-            AniList anime & anime movies work out of the box. To browse Hollywood & international Movies/TV from TMDB, paste a free TMDB v3 API key (saved locally on your host PC).
+            AniList anime &amp; anime movies work out of the box. To browse Hollywood &amp; international Movies/TV from TMDB, paste a free TMDB v3 API key (saved locally on your host PC).
           </p>
           {isLocalHost ? (
             <form onSubmit={handleSaveTmdbKey} className="flex gap-2 pt-1">
@@ -373,12 +456,12 @@ export function DiscoverHub({
                 value={tmdbKeyInput}
                 onChange={(e) => setTmdbKeyInput(e.target.value)}
                 placeholder="Paste TMDB API key..."
-                className="flex-1 bg-[#080a10] border border-white/15 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-cyan-500"
+                className="flex-1 wl-bg-input border rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-white/30"
               />
               <button
                 type="submit"
                 disabled={savingKey || !tmdbKeyInput.trim()}
-                className="px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-xs font-semibold text-white cursor-pointer"
+                className="px-4 py-2 rounded-xl wl-btn-accent disabled:opacity-40 text-xs font-semibold cursor-pointer"
               >
                 {savingKey ? 'Saving...' : 'Save Key'}
               </button>
@@ -401,7 +484,7 @@ export function DiscoverHub({
           {Array.from({ length: 12 }).map((_, idx) => (
             <div
               key={idx}
-              className="rounded-2xl overflow-hidden bg-[#111524] border border-white/[0.06] flex flex-col"
+              className="rounded-2xl overflow-hidden wl-bg-panel border flex flex-col"
             >
               <div className="aspect-[2/3] skeleton-shimmer" />
               <div className="p-3 space-y-2">
@@ -420,7 +503,7 @@ export function DiscoverHub({
                 <div
                   key={item.id}
                   onClick={() => setSelected(item)}
-                  className="group rounded-2xl overflow-hidden bg-[#111524]/90 border border-white/[0.07] hover:border-violet-500/60 hover:shadow-xl hover:shadow-violet-950/40 transition-all duration-200 hover:-translate-y-1 cursor-pointer flex flex-col"
+                  className="group rounded-2xl overflow-hidden wl-bg-panel border wl-card-hover wl-content-auto cursor-pointer flex flex-col"
                 >
                   <div className="relative aspect-[2/3] bg-[#080a10] overflow-hidden">
                     {item.coverImage ? (
@@ -446,25 +529,37 @@ export function DiscoverHub({
                       </span>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void toggleWatchlist(item);
-                      }}
-                      className={`absolute top-2 right-2 p-1.5 rounded-lg backdrop-blur-md transition cursor-pointer ${
-                        saved
-                          ? 'bg-emerald-500/90 text-white shadow'
-                          : 'bg-black/65 text-slate-200 hover:bg-violet-600 border border-white/10'
-                      }`}
-                      title={saved ? 'Remove from Watchlist' : 'Add to Watchlist'}
-                    >
-                      {saved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
-                    </button>
+                    {isLocalHost && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void toggleWatchlist(item);
+                        }}
+                        className={`absolute top-2 right-2 p-1.5 rounded-lg backdrop-blur-md transition cursor-pointer ${
+                          saved
+                            ? 'bg-emerald-500/90 text-white shadow'
+                            : 'bg-black/65 text-slate-200 hover:bg-white/20 border border-white/10'
+                        }`}
+                        title={saved ? 'Remove from Watchlist' : 'Add to Watchlist'}
+                      >
+                        {saved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
+                      </button>
+                    )}
 
                     <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-1.5">
-                      {item.nextAiringEpisode ? (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-violet-600/90 text-white truncate">
+                      {dubBadgeLabel ? (
+                        <span
+                          className={`text-[9px] font-bold px-2 py-0.5 rounded-md border backdrop-blur truncate ${
+                            tab === 'tagalog-dub'
+                              ? 'bg-rose-600/90 border-rose-400/40 text-white'
+                              : 'bg-amber-600/90 border-amber-400/40 text-white'
+                          }`}
+                        >
+                          {dubBadgeLabel}
+                        </span>
+                      ) : item.nextAiringEpisode ? (
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md wl-btn-accent truncate">
                           Ep {item.nextAiringEpisode.episode} soon
                         </span>
                       ) : (
@@ -476,10 +571,16 @@ export function DiscoverHub({
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          onOpenTorrentsWithTitle(item.title);
+                          onOpenTorrentsWithTitle(item.title, activeAudioPref);
                         }}
-                        className="opacity-0 group-hover:opacity-100 px-2 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-[10px] font-bold text-white flex items-center gap-1 transition cursor-pointer shrink-0"
-                        title="Search torrents for this title"
+                        className="opacity-0 group-hover:opacity-100 px-2 py-1 rounded-lg wl-btn-accent text-[10px] font-bold flex items-center gap-1 transition cursor-pointer shrink-0"
+                        title={
+                          tab === 'tagalog-dub'
+                            ? 'Search Tagalog Dub torrents'
+                            : tab === 'english-dub'
+                              ? 'Search English Dub torrents'
+                              : 'Search torrents for this title'
+                        }
                       >
                         <Play className="w-2.5 h-2.5 fill-current" />
                         Watch
@@ -488,7 +589,7 @@ export function DiscoverHub({
                   </div>
 
                   <div className="p-2.5 flex-1 flex flex-col justify-between">
-                    <p className="text-xs font-semibold text-slate-100 line-clamp-2 group-hover:text-violet-300 transition leading-snug">
+                    <p className="text-xs font-semibold text-slate-100 line-clamp-2 group-hover:text-white transition leading-snug">
                       {item.title}
                     </p>
                     <div className="mt-1.5 flex items-center justify-between text-[10px] text-slate-400">
@@ -505,7 +606,7 @@ export function DiscoverHub({
           {items.length > 0 && (
             <div ref={loadMoreSentinelRef} className="py-6 flex flex-col items-center justify-center gap-2">
               {loadingMore ? (
-                <div className="flex items-center gap-2 text-xs text-violet-300">
+                <div className="flex items-center gap-2 text-xs wl-accent-text">
                   <Loader2 className="w-4 h-4 animate-spin" />
                   Loading page {page + 1}...
                 </div>
@@ -531,11 +632,11 @@ export function DiscoverHub({
       {selected && (
         <div
           onClick={() => setSelected(null)}
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 wl-animate-fade"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl bg-[#111524] border border-white/10 rounded-3xl overflow-hidden shadow-2xl max-h-[88vh] flex flex-col"
+            className="w-full max-w-2xl wl-bg-panel border rounded-3xl overflow-hidden shadow-2xl max-h-[88vh] flex flex-col wl-animate-modal"
           >
             <div className="relative h-48 bg-[#080a10] shrink-0">
               {(selected.bannerImage || selected.coverImage) && (
@@ -561,7 +662,7 @@ export function DiscoverHub({
                   <img
                     src={selected.coverImage}
                     alt={selected.title}
-                    className="w-24 h-36 object-cover rounded-2xl border-2 border-[#111524] shadow-xl shrink-0"
+                    className="w-24 h-36 object-cover rounded-2xl border-2 border-black/80 shadow-xl shrink-0"
                   />
                 )}
                 <div className="min-w-0 pb-1">
@@ -570,6 +671,17 @@ export function DiscoverHub({
                     <p className="text-xs text-slate-400 truncate">{selected.nativeTitle}</p>
                   )}
                   <div className="flex items-center gap-2 mt-2 flex-wrap text-xs text-slate-300">
+                    {dubBadgeLabel && (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          tab === 'tagalog-dub'
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/35'
+                            : 'bg-amber-500/20 text-amber-300 border border-amber-500/35'
+                        }`}
+                      >
+                        {dubBadgeLabel}
+                      </span>
+                    )}
                     {selected.score && (
                       <span className="flex items-center gap-1 text-amber-300 font-semibold">
                         <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400" />
@@ -613,13 +725,45 @@ export function DiscoverHub({
                   onClick={() => {
                     const t = selected.title;
                     setSelected(null);
-                    onOpenTorrentsWithTitle(t);
+                    onOpenTorrentsWithTitle(t, activeAudioPref);
                   }}
                   className="px-4 py-2.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Magnet className="w-3.5 h-3.5" />
-                  Stream via Torrent Browser
+                  {tab === 'tagalog-dub'
+                    ? 'Stream Tagalog Dub'
+                    : tab === 'english-dub'
+                      ? 'Stream English Dub'
+                      : 'Stream via Torrent Browser'}
                 </button>
+                {tab !== 'tagalog-dub' && !tab.startsWith('tmdb') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t = selected.title;
+                      setSelected(null);
+                      onOpenTorrentsWithTitle(t, 'tagalog');
+                    }}
+                    className="px-3.5 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Languages className="w-3.5 h-3.5" />
+                    Tagalog Dub
+                  </button>
+                )}
+                {tab !== 'english-dub' && !tab.startsWith('tmdb') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t = selected.title;
+                      setSelected(null);
+                      onOpenTorrentsWithTitle(t, 'dub');
+                    }}
+                    className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-semibold text-amber-200 flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                    Eng Dub
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -631,23 +775,25 @@ export function DiscoverHub({
                   <Play className="w-3.5 h-3.5 fill-current" />
                   Play Local File
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void toggleWatchlist(selected)}
-                  className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
-                >
-                  {watchlistMap.has(selected.id) ? (
-                    <>
-                      <BookmarkCheck className="w-3.5 h-3.5 text-emerald-400" />
-                      Saved
-                    </>
-                  ) : (
-                    <>
-                      <Bookmark className="w-3.5 h-3.5" />
-                      Add to Watchlist
-                    </>
-                  )}
-                </button>
+                {isLocalHost && (
+                  <button
+                    type="button"
+                    onClick={() => void toggleWatchlist(selected)}
+                    className="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {watchlistMap.has(selected.id) ? (
+                      <>
+                        <BookmarkCheck className="w-3.5 h-3.5 text-emerald-400" />
+                        Saved
+                      </>
+                    ) : (
+                      <>
+                        <Bookmark className="w-3.5 h-3.5" />
+                        Add to Watchlist
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             </div>
           </div>

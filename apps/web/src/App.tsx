@@ -141,6 +141,7 @@ export default function App() {
   const [torrentContextTitle, setTorrentContextTitle] = useState<string | null>(null);
   const [torrentContextSeason, setTorrentContextSeason] = useState<number | null>(null);
   const [torrentContextEpisode, setTorrentContextEpisode] = useState<number | null>(null);
+  const [torrentContextAudio, setTorrentContextAudio] = useState<'all' | 'sub' | 'dub' | 'tagalog' | 'dual' | null>(null);
 
   // Auto-rejoin state so refreshing the browser goes straight back into the video & room
   const autoRejoinRoomId = initialRoomFromUrl || initialSavedSession?.roomId;
@@ -248,6 +249,15 @@ export default function App() {
     const res = await joinRoom(roomId, nextProfile, passcode);
     if (res.ok) {
       saveSession({ roomId, passcode, activeNav: 'watch' });
+    }
+    return res;
+  };
+
+  const handleSwitchRoom = async (nextRoomId: string, passcode?: string) => {
+    const res = await joinRoom(nextRoomId, profile, passcode);
+    if (res.ok) {
+      if (rtc.inCall) rtc.leaveCall();
+      saveSession({ roomId: nextRoomId, passcode, activeNav });
     }
     return res;
   };
@@ -587,15 +597,12 @@ export default function App() {
               speakingPeers={rtc.speakingPeers}
               canControl={canControl}
               canManageRooms={isRoomHost || isLocalHost}
-              onSwitchRoom={(nextRoomId) => {
-                if (rtc.inCall) rtc.leaveCall();
-                void joinRoom(nextRoomId, profile);
-              }}
+              isLocalHost={isLocalHost}
+              onSwitchRoom={handleSwitchRoom}
               onCreateRoom={async (name, passcode) => {
                 const res = await createRoom(name, undefined, passcode);
                 if (res.ok && res.room) {
-                  if (rtc.inCall) rtc.leaveCall();
-                  await joinRoom(res.room.id, profile, passcode);
+                  await handleSwitchRoom(res.room.id, passcode);
                 }
                 return { ok: res.ok, error: res.error };
               }}
@@ -626,10 +633,11 @@ export default function App() {
                 isLocalHost={isLocalHost}
                 watchlist={watchlist}
                 onRefreshWatchlist={refreshWatchlist}
-                onOpenTorrentsWithTitle={(title) => {
+                onOpenTorrentsWithTitle={(title, audioPref) => {
                   setTorrentContextTitle(title);
                   setTorrentContextSeason(null);
                   setTorrentContextEpisode(null);
+                  setTorrentContextAudio(audioPref ?? null);
                   setActiveNav('torrents');
                 }}
                 onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
@@ -645,10 +653,12 @@ export default function App() {
                 contextTitle={torrentContextTitle}
                 contextSeason={torrentContextSeason}
                 contextEpisode={torrentContextEpisode}
+                contextAudioFilter={torrentContextAudio}
                 onClearContextTitle={() => {
                   setTorrentContextTitle(null);
                   setTorrentContextSeason(null);
                   setTorrentContextEpisode(null);
+                  setTorrentContextAudio(null);
                 }}
                 onPlayMediaInRoom={(media) => {
                   setMedia(media);
@@ -664,12 +674,14 @@ export default function App() {
             {activeNav === 'watchlist' && (
               <WatchlistPanel
                 serverUrl={serverUrl}
+                isLocalHost={isLocalHost}
                 entries={watchlist}
                 onRefresh={refreshWatchlist}
                 onOpenTorrentsWithTitle={(title) => {
                   setTorrentContextTitle(title);
                   setTorrentContextSeason(null);
                   setTorrentContextEpisode(null);
+                  setTorrentContextAudio(null);
                   setActiveNav('torrents');
                 }}
                 onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
@@ -856,17 +868,17 @@ export default function App() {
                 speakingPeers={rtc.speakingPeers}
                 canControl={canControl}
                 canManageRooms={isRoomHost || isLocalHost}
-                onSwitchRoom={(nextRoomId) => {
-                  if (rtc.inCall) rtc.leaveCall();
-                  void joinRoom(nextRoomId, profile);
-                  setMobileDrawer('none');
+                isLocalHost={isLocalHost}
+                onSwitchRoom={async (nextRoomId, passcode) => {
+                  const res = await handleSwitchRoom(nextRoomId, passcode);
+                  if (res.ok) setMobileDrawer('none');
+                  return res;
                 }}
                 onCreateRoom={async (name, passcode) => {
                   const res = await createRoom(name, undefined, passcode);
                   if (res.ok && res.room) {
-                    if (rtc.inCall) rtc.leaveCall();
-                    await joinRoom(res.room.id, profile, passcode);
-                    setMobileDrawer('none');
+                    const joined = await handleSwitchRoom(res.room.id, passcode);
+                    if (joined.ok) setMobileDrawer('none');
                   }
                   return { ok: res.ok, error: res.error };
                 }}

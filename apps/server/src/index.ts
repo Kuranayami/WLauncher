@@ -288,7 +288,11 @@ async function main() {
         return await catalogManager.searchAnime(query.q, page);
       }
       const cat =
-        query.category === 'airing' || query.category === 'movies' || query.category === 'top'
+        query.category === 'airing' ||
+        query.category === 'movies' ||
+        query.category === 'top' ||
+        query.category === 'tagalog-dub' ||
+        query.category === 'english-dub'
           ? query.category
           : 'trending';
       return await catalogManager.getAnimeCatalog(cat, page);

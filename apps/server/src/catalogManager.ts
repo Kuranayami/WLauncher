@@ -23,6 +23,71 @@ const TMDB_BASE = 'https://api.themoviedb.org/3';
 const TMDB_IMG = 'https://image.tmdb.org/t/p';
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 
+// Curated popular anime with official / widely-aired Tagalog dubs
+// (Muse PH, Ani-One PH, Netflix PH, Bilibili PH, GMA-7, ABS-CBN, TV5, Hero TV)
+const TAGALOG_DUB_ANILIST_IDS: number[] = [
+  151807, // Solo Leveling
+  101922, // Demon Slayer: Kimetsu no Yaiba
+  113415, // Jujutsu Kaisen
+  21,     // One Piece
+  140960, // Spy x Family
+  171018, // DAN DA DAN
+  154587, // Frieren: Beyond Journey's End
+  153288, // Kaiju No. 8
+  127230, // Chainsaw Man
+  16498,  // Attack on Titan
+  20,     // Naruto
+  1735,   // Naruto: Shippuden
+  813,    // Dragon Ball Z
+  21175,  // Dragon Ball Super
+  269,    // Bleach
+  11061,  // Hunter x Hunter (2011)
+  170,    // Slam Dunk
+  392,    // Yu Yu Hakusho (Ghost Fighter)
+  238,    // Flame of Recca
+  21459,  // My Hero Academia
+  21087,  // One Punch Man
+  97940,  // Black Clover
+  120120, // Tokyo Revengers
+  20464,  // Haikyuu!!
+  137822, // Blue Lock
+  151801, // Mashle: Magic and Muscles
+  163270, // Wind Breaker
+  177709, // Sakamoto Days
+  101280, // That Time I Got Reincarnated as a Slime
+  99263,  // The Rising of the Shield Hero
+  11757,  // Sword Art Online
+  105333, // Dr. Stone
+  105310, // Fire Force
+  101348, // Vinland Saga
+  21507,  // Mob Psycho 100
+  5114,   // Fullmetal Alchemist: Brotherhood
+  1535,   // Death Note
+  1575,   // Code Geass
+  6702,   // Fairy Tail
+  249,    // Inuyasha
+  45,     // Rurouni Kenshin (Samurai X)
+  263,    // Hajime no Ippo (Knockout)
+  235,    // Detective Conan
+  20755,  // Assassination Classroom
+  98659,  // Classroom of the Elite
+  151970, // Shangri-La Frontier
+  150672, // Oshi no Ko
+  153518, // Delicious in Dungeon
+  120377, // Cyberpunk: Edgerunners
+  159831, // Zom 100: Bucket List of the Dead
+  147103, // My Happy Marriage
+  133965, // Komi Can't Communicate
+  21827,  // Violet Evergarden
+  21519,  // Your Name
+  142770, // Suzume
+  20954,  // A Silent Voice
+  1604,   // Katekyo Hitman Reborn!
+  15,     // Eyeshield 21
+  154,    // Shaman King
+  232,    // Cardcaptor Sakura
+];
+
 const ANILIST_MEDIA_FIELDS = `
   id
   title {
@@ -252,6 +317,10 @@ export class CatalogManager {
   }
 
   private setCached(key: string, data: CatalogPageResult, ttlMs = 5 * 60 * 1000): void {
+    if (this.cache.size >= 100) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey) this.cache.delete(oldestKey);
+    }
     this.cache.set(key, { expiresAt: Date.now() + ttlMs, data });
   }
 
@@ -260,7 +329,8 @@ export class CatalogManager {
   private async queryAniList(
     query: string,
     variables: Record<string, unknown>,
-    page: number
+    page: number,
+    options?: { requireEnglishTitle?: boolean }
   ): Promise<CatalogPageResult> {
     const res = await fetch(ANILIST_ENDPOINT, {
       method: 'POST',
@@ -269,25 +339,88 @@ export class CatalogManager {
         Accept: 'application/json',
       },
       body: JSON.stringify({ query, variables }),
+      signal: AbortSignal.timeout(12000),
     });
+    if (res.status === 429) {
+      throw new Error('AniList is briefly rate-limiting requests. Wait a few seconds and try again.');
+    }
     if (!res.ok) {
       throw new Error(`AniList API returned ${res.status}`);
     }
     const json = (await res.json()) as {
       data?: { Page?: { pageInfo?: { hasNextPage?: boolean }; media?: any[] } };
     };
-    const media = json.data?.Page?.media ?? [];
+    let media = json.data?.Page?.media ?? [];
+    if (options?.requireEnglishTitle) {
+      const withEng = media.filter((m) => Boolean(m?.title?.english));
+      if (withEng.length > 0) media = withEng;
+    }
     const hasNextPage = Boolean(json.data?.Page?.pageInfo?.hasNextPage);
     return { items: media.map(mapAniListNode), page, hasNextPage };
   }
 
   async getAnimeCatalog(
-    category: 'trending' | 'airing' | 'movies' | 'top',
+    category: 'trending' | 'airing' | 'movies' | 'top' | 'tagalog-dub' | 'english-dub',
     page = 1
   ): Promise<CatalogPageResult> {
     const cacheKey = `anilist:${category}:${page}`;
     const cached = this.getCached(cacheKey);
     if (cached) return cached;
+
+    if (category === 'tagalog-dub') {
+      const pageSize = 20;
+      const start = (page - 1) * pageSize;
+      const sliceIds = TAGALOG_DUB_ANILIST_IDS.slice(start, start + pageSize);
+      if (sliceIds.length === 0) {
+        return { items: [], page, hasNextPage: false };
+      }
+      const query = `
+        query ($ids: [Int]) {
+          Page(page: 1, perPage: 20) {
+            media(id_in: $ids, type: ANIME, isAdult: false) {
+              ${ANILIST_MEDIA_FIELDS}
+            }
+          }
+        }
+      `;
+      const raw = await this.queryAniList(query, { ids: sliceIds }, page);
+      // Preserve our curated order (newest hits + beloved classics)
+      const orderMap = new Map(sliceIds.map((id, idx) => [String(id), idx]));
+      const ordered = [...raw.items].sort(
+        (a, b) => (orderMap.get(a.externalId) ?? 999) - (orderMap.get(b.externalId) ?? 999)
+      );
+      const result: CatalogPageResult = {
+        items: ordered,
+        page,
+        hasNextPage: start + pageSize < TAGALOG_DUB_ANILIST_IDS.length,
+      };
+      this.setCached(cacheKey, result, 10 * 60 * 1000);
+      return result;
+    }
+
+    if (category === 'english-dub') {
+      const query = `
+        query ($page: Int) {
+          Page(page: $page, perPage: 24) {
+            pageInfo { hasNextPage }
+            media(
+              type: ANIME,
+              isAdult: false,
+              countryOfOrigin: JP,
+              status_in: [FINISHED, RELEASING],
+              format_in: [TV, MOVIE, ONA],
+              popularity_greater: 35000,
+              sort: [TRENDING_DESC, POPULARITY_DESC]
+            ) {
+              ${ANILIST_MEDIA_FIELDS}
+            }
+          }
+        }
+      `;
+      const result = await this.queryAniList(query, { page }, page, { requireEnglishTitle: true });
+      this.setCached(cacheKey, result, 5 * 60 * 1000);
+      return result;
+    }
 
     let filterArgs = 'type: ANIME, isAdult: false, sort: TRENDING_DESC';
     if (category === 'airing') {
@@ -359,7 +492,10 @@ export class CatalogManager {
       ? `${TMDB_BASE}/search/${type}?api_key=${encodeURIComponent(apiKey)}&query=${encodeURIComponent(clean)}&page=${page}&include_adult=false`
       : `${TMDB_BASE}/trending/${type}/week?api_key=${encodeURIComponent(apiKey)}&page=${page}`;
 
-    const res = await fetch(endpoint, { headers: { Accept: 'application/json' } });
+    const res = await fetch(endpoint, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
     if (!res.ok) {
       throw new Error(`TMDB API returned ${res.status}. Check your TMDB API key.`);
     }

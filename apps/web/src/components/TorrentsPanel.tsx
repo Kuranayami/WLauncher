@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -56,6 +56,7 @@ interface TorrentsPanelProps {
   contextTitle?: string | null;
   contextSeason?: number | null;
   contextEpisode?: number | null;
+  contextAudioFilter?: 'all' | 'sub' | 'dub' | 'tagalog' | 'dual' | null;
   onClearContextTitle?: () => void;
   onPlayMediaInRoom: (media: MediaItem) => void;
   onAddMediaToQueue: (media: MediaItem) => void;
@@ -69,6 +70,7 @@ export function TorrentsPanel({
   contextTitle,
   contextSeason,
   contextEpisode,
+  contextAudioFilter,
   onClearContextTitle,
   onPlayMediaInRoom,
   onAddMediaToQueue,
@@ -115,6 +117,7 @@ export function TorrentsPanel({
   const [selectedResultIds, setSelectedResultIds] = useState<Record<string, boolean>>({});
   const [busyResultId, setBusyResultId] = useState<string | null>(null);
   const [batchAdding, setBatchAdding] = useState(false);
+  const searchSeqRef = useRef(0);
 
   const base = getApiBaseUrl(serverUrl);
 
@@ -172,6 +175,7 @@ export function TorrentsPanel({
   };
 
   const runSearch = async (q: string, provId = selectedProviderFilter) => {
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setError(null);
     setSelectedResultIds({});
@@ -181,12 +185,16 @@ export function TorrentsPanel({
       if (provId && provId !== 'all') qs.set('providerId', provId);
       const res = await fetch(`${base}/api/torrents/search?${qs.toString()}`);
       const data: TorrentSearchResponse = await res.json();
+      if (seq !== searchSeqRef.current) return;
       setSearchResults(data.results ?? []);
       setProviderErrors(data.providerErrors ?? []);
     } catch {
+      if (seq !== searchSeqRef.current) return;
       setError('Failed to search torrent providers.');
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) {
+        setSearching(false);
+      }
     }
   };
 
@@ -206,21 +214,27 @@ export function TorrentsPanel({
   // Auto-populate and search when user jumps here from Discover / Watchlist / Player
   useEffect(() => {
     if (contextTitle) {
-      setSearchQuery(contextTitle);
-      setSeasonFilter(contextSeason ? String(contextSeason) : 'all');
-      setEpisodeFilter(contextEpisode ? String(contextEpisode) : '');
-      setSubTab('browser');
+      const nextAudio = contextAudioFilter ?? 'all';
+      const dubSuffix =
+        nextAudio === 'tagalog' ? ' Tagalog' : nextAudio === 'dub' ? ' Dub' : '';
       const seSuffix =
         contextSeason && contextEpisode
           ? ` S${String(contextSeason).padStart(2, '0')}E${String(contextEpisode).padStart(2, '0')}`
           : contextSeason
             ? ` S${String(contextSeason).padStart(2, '0')}`
             : '';
-      void runSearch(`${contextTitle}${seSuffix}`.trim(), selectedProviderFilter);
+      const fullQuery = `${contextTitle}${seSuffix}${dubSuffix}`.trim();
+      setSearchQuery(fullQuery);
+      setAudioFilter(nextAudio);
+      setSeasonFilter(contextSeason ? String(contextSeason) : 'all');
+      setEpisodeFilter(contextEpisode ? String(contextEpisode) : '');
+      setSubTab('browser');
+      void runSearch(fullQuery, selectedProviderFilter);
+      onClearContextTitle?.();
     } else if (searchResults.length === 0) {
       void runSearch('', 'all');
     }
-  }, [contextTitle, contextSeason, contextEpisode]);
+  }, [contextTitle, contextSeason, contextEpisode, contextAudioFilter]);
 
   // Parse season/episode metadata for every search result
   const enrichedResults = useMemo(() => {

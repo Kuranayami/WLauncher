@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Crown,
@@ -15,6 +15,7 @@ import {
   Trash2,
   Tv,
   Video,
+  X,
 } from 'lucide-react';
 import type { RoomState, RoomSummary } from '@wlauncher/shared';
 import type { UserProfile } from '../hooks/useRoom';
@@ -27,7 +28,8 @@ interface RoomSidebarProps {
   speakingPeers: Record<string, boolean>;
   canControl: boolean;
   canManageRooms: boolean;
-  onSwitchRoom: (roomId: string) => void;
+  isLocalHost?: boolean;
+  onSwitchRoom: (roomId: string, passcode?: string) => Promise<{ ok: boolean; error?: string }>;
   onCreateRoom: (name: string, passcode?: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteRoom: (roomId: string) => Promise<{ ok: boolean; error?: string }>;
   onOpenEditProfile: () => void;
@@ -46,6 +48,7 @@ export function RoomSidebar({
   speakingPeers,
   canControl,
   canManageRooms,
+  isLocalHost,
   onSwitchRoom,
   onCreateRoom,
   onDeleteRoom,
@@ -61,6 +64,33 @@ export function RoomSidebar({
   const [newPasscode, setNewPasscode] = useState('');
   const [roomErr, setRoomErr] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [passcodePromptRoomId, setPasscodePromptRoomId] = useState<string | null>(null);
+  const [switchPasscode, setSwitchPasscode] = useState('');
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const t = window.setTimeout(() => setConfirmDeleteId(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [confirmDeleteId]);
+
+  const attemptSwitch = async (targetRoomId: string, hasPasscode: boolean, suppliedPass?: string) => {
+    setRoomErr(null);
+    if (hasPasscode && !isLocalHost && suppliedPass === undefined) {
+      setPasscodePromptRoomId(targetRoomId);
+      setSwitchPasscode('');
+      return;
+    }
+    const res = await onSwitchRoom(targetRoomId, suppliedPass);
+    if (!res.ok) {
+      setRoomErr(res.error || 'Could not switch room.');
+      if (hasPasscode && !isLocalHost) {
+        setPasscodePromptRoomId(targetRoomId);
+      }
+      return;
+    }
+    setPasscodePromptRoomId(null);
+    setSwitchPasscode('');
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -167,67 +197,117 @@ export function RoomSidebar({
             {rooms.map((r) => {
               const active = r.id === currentRoom.id;
               const confirming = confirmDeleteId === r.id;
+              const promptingPass = passcodePromptRoomId === r.id;
               return (
-                <div
-                  key={r.id}
-                  className={`w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded-xl text-xs transition border group ${
-                    active
-                      ? 'wl-pill-active font-semibold'
-                      : 'border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!active) onSwitchRoom(r.id);
-                    }}
-                    className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                <div key={r.id} className="space-y-1">
+                  <div
+                    className={`w-full flex items-center justify-between gap-1 px-2 py-1.5 rounded-xl text-xs transition border group ${
+                      active
+                        ? 'wl-pill-active font-semibold'
+                        : 'border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                    }`}
                   >
-                    <Hash className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                    <span className="truncate">{r.name}</span>
-                    {r.hasPasscode && <Lock className="w-3 h-3 text-amber-400 shrink-0" />}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!active) void attemptSwitch(r.id, r.hasPasscode);
+                      }}
+                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <Hash className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                      <span className="truncate">{r.name}</span>
+                      {r.hasPasscode && <Lock className="w-3 h-3 text-amber-400 shrink-0" />}
+                    </button>
 
-                  <div className="flex items-center gap-1 text-[10px] shrink-0">
-                    {r.inCallCount > 0 && (
-                      <span className="text-emerald-400 flex items-center gap-0.5">
-                        <Video className="w-3 h-3" />
-                        {r.inCallCount}
-                      </span>
-                    )}
-                    <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300">{r.memberCount}</span>
+                    <div className="flex items-center gap-1 text-[10px] shrink-0">
+                      {r.inCallCount > 0 && (
+                        <span className="text-emerald-400 flex items-center gap-0.5">
+                          <Video className="w-3 h-3" />
+                          {r.inCallCount}
+                        </span>
+                      )}
+                      <span className="px-1.5 py-0.5 rounded bg-white/5 text-slate-300">{r.memberCount}</span>
 
-                    {canManageRooms && rooms.length > 1 && (
-                      confirming ? (
-                        <button
-                          type="button"
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            setRoomErr(null);
-                            const res = await onDeleteRoom(r.id);
-                            setConfirmDeleteId(null);
-                            if (!res.ok) setRoomErr(res.error || 'Could not delete room.');
-                          }}
-                          className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
-                        >
-                          Confirm
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setRoomErr(null);
-                            setConfirmDeleteId(r.id);
-                          }}
-                          className="p-1.5 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
-                          title={`Delete #${r.name}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )
-                    )}
+                      {canManageRooms && rooms.length > 1 && (
+                        confirming ? (
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                setRoomErr(null);
+                                const res = await onDeleteRoom(r.id);
+                                setConfirmDeleteId(null);
+                                if (!res.ok) setRoomErr(res.error || 'Could not delete room.');
+                              }}
+                              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeleteId(null);
+                              }}
+                              className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
+                              title="Cancel"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRoomErr(null);
+                              setConfirmDeleteId(r.id);
+                            }}
+                            className="p-1.5 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            title={`Delete #${r.name}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )
+                      )}
+                    </div>
                   </div>
+
+                  {promptingPass && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void attemptSwitch(r.id, true, switchPasscode);
+                      }}
+                      className="flex items-center gap-1 px-2 py-1.5 rounded-xl wl-bg-input border"
+                    >
+                      <input
+                        type="password"
+                        value={switchPasscode}
+                        onChange={(e) => setSwitchPasscode(e.target.value)}
+                        placeholder="Room passcode..."
+                        autoFocus
+                        className="flex-1 min-w-0 bg-transparent text-xs text-white outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="px-2 py-0.5 rounded-lg wl-btn-accent text-[10px] font-bold cursor-pointer"
+                      >
+                        Join
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPasscodePromptRoomId(null);
+                          setSwitchPasscode('');
+                        }}
+                        className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </form>
+                  )}
                 </div>
               );
             })}

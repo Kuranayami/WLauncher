@@ -5,6 +5,7 @@ import { getApiBaseUrl } from '../lib/socket';
 
 interface WatchlistPanelProps {
   serverUrl: string;
+  isLocalHost: boolean;
   entries: WatchlistEntry[];
   onRefresh: () => void;
   onOpenTorrentsWithTitle: (title: string) => void;
@@ -13,6 +14,7 @@ interface WatchlistPanelProps {
 
 export function WatchlistPanel({
   serverUrl,
+  isLocalHost,
   entries,
   onRefresh,
   onOpenTorrentsWithTitle,
@@ -28,21 +30,31 @@ export function WatchlistPanel({
     status: 'watching' | 'plan' | 'completed',
     watchedEpisodes: number
   ) => {
-    await fetch(`${base}/api/watchlist`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ item: entry.item, status, watchedEpisodes }),
-    });
-    onRefresh();
+    if (!isLocalHost) return;
+    try {
+      const res = await fetch(`${base}/api/watchlist`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item: entry.item, status, watchedEpisodes }),
+      });
+      if (res.ok) onRefresh();
+    } catch {
+      // ignore transient network errors
+    }
   };
 
   const removeEntry = async (id: string) => {
-    await fetch(`${base}/api/watchlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    onRefresh();
+    if (!isLocalHost) return;
+    try {
+      const res = await fetch(`${base}/api/watchlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (res.ok) onRefresh();
+    } catch {
+      // ignore
+    }
   };
 
   return (
-    <div className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-5">
+    <div className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-5 wl-animate-page">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-white flex items-center gap-2">
@@ -60,8 +72,8 @@ export function WatchlistPanel({
               onClick={() => setFilter(f)}
               className={`px-3 py-1.5 rounded-xl text-xs font-medium capitalize border transition cursor-pointer ${
                 filter === f
-                  ? 'bg-violet-600/25 border-violet-500/60 text-white'
-                  : 'bg-[#121521] border-white/10 text-slate-400 hover:text-white'
+                  ? 'wl-pill-active font-semibold'
+                  : 'wl-bg-panel text-slate-400 hover:text-white'
               }`}
             >
               {f === 'plan' ? 'Plan to Watch' : f}
@@ -86,7 +98,7 @@ export function WatchlistPanel({
             return (
               <div
                 key={entry.item.id}
-                className="rounded-2xl bg-[#121521] border border-white/10 p-3.5 flex gap-3.5"
+                className="rounded-2xl wl-bg-panel border p-3.5 flex gap-3.5 wl-card-hover"
               >
                 <div className="w-20 h-28 rounded-xl overflow-hidden bg-[#0b0d14] shrink-0">
                   {entry.item.coverImage ? (
@@ -106,14 +118,16 @@ export function WatchlistPanel({
                   <div>
                     <div className="flex items-start justify-between gap-2">
                       <h3 className="text-xs font-bold text-white line-clamp-2">{entry.item.title}</h3>
-                      <button
-                        type="button"
-                        onClick={() => void removeEntry(entry.item.id)}
-                        className="text-slate-500 hover:text-rose-400 cursor-pointer shrink-0"
-                        title="Remove from watchlist"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {isLocalHost && (
+                        <button
+                          type="button"
+                          onClick={() => void removeEntry(entry.item.id)}
+                          className="text-slate-500 hover:text-rose-400 cursor-pointer shrink-0"
+                          title="Remove from watchlist"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-400">
@@ -123,21 +137,27 @@ export function WatchlistPanel({
                           {entry.item.score}
                         </span>
                       )}
-                      <select
-                        value={entry.status}
-                        onChange={(e) =>
-                          void updateEntry(
-                            entry,
-                            e.target.value as 'watching' | 'plan' | 'completed',
-                            entry.watchedEpisodes
-                          )
-                        }
-                        className="bg-[#0b0d14] border border-white/10 rounded-md px-1.5 py-0.5 text-[10px] text-slate-200 outline-none cursor-pointer"
-                      >
-                        <option value="watching">Watching</option>
-                        <option value="plan">Plan to Watch</option>
-                        <option value="completed">Completed</option>
-                      </select>
+                      {isLocalHost ? (
+                        <select
+                          value={entry.status}
+                          onChange={(e) =>
+                            void updateEntry(
+                              entry,
+                              e.target.value as 'watching' | 'plan' | 'completed',
+                              entry.watchedEpisodes
+                            )
+                          }
+                          className="wl-bg-input border rounded-md px-1.5 py-0.5 text-[10px] text-slate-200 outline-none cursor-pointer"
+                        >
+                          <option value="watching">Watching</option>
+                          <option value="plan">Plan to Watch</option>
+                          <option value="completed">Completed</option>
+                        </select>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded-md bg-white/5 text-[10px] capitalize text-slate-300">
+                          {entry.status === 'plan' ? 'Plan to Watch' : entry.status}
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -148,18 +168,20 @@ export function WatchlistPanel({
                         Ep {entry.watchedEpisodes}
                         {total > 0 ? ` / ${total}` : ''}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const nextEp = entry.watchedEpisodes + 1;
-                          const nextStatus = total > 0 && nextEp >= total ? 'completed' : 'watching';
-                          void updateEntry(entry, nextStatus, nextEp);
-                        }}
-                        className="px-2 py-0.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 text-[10px] font-semibold flex items-center gap-0.5 cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3" />
-                        1 Ep
-                      </button>
+                      {isLocalHost && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextEp = entry.watchedEpisodes + 1;
+                            const nextStatus = total > 0 && nextEp >= total ? 'completed' : 'watching';
+                            void updateEntry(entry, nextStatus, nextEp);
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 text-[10px] font-semibold flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          1 Ep
+                        </button>
+                      )}
                     </div>
                     {total > 0 && (
                       <div className="h-1 rounded-full bg-white/10 overflow-hidden">
@@ -171,7 +193,7 @@ export function WatchlistPanel({
                       <button
                         type="button"
                         onClick={() => onOpenTorrentsWithTitle(entry.item.title)}
-                        className="flex-1 py-1 rounded-lg bg-violet-600/25 hover:bg-violet-600/40 text-[11px] font-medium text-violet-200 flex items-center justify-center gap-1 cursor-pointer"
+                        className="flex-1 py-1 rounded-lg wl-btn-accent text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <Magnet className="w-3 h-3" />
                         Torrent

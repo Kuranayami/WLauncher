@@ -153,16 +153,23 @@ export function JoinScreen({
 
   const selectedRoom = rooms.find((r) => r.id === selectedRoomId) || rooms[0];
 
-  const handleJoin = async (roomIdToJoin?: string) => {
+  useEffect(() => {
+    if (rooms.length > 0 && !rooms.some((r) => r.id === selectedRoomId)) {
+      setSelectedRoomId(rooms[0].id);
+    }
+  }, [rooms, selectedRoomId]);
+
+  const handleJoin = async (roomIdToJoin?: string, passcodeOverride?: string) => {
     const cleanName = name.trim();
-    if (!cleanName) {
-      setError('Enter a display name first.');
+    if (cleanName.length < 2) {
+      setError('Display name must be at least 2 characters.');
       return;
     }
     const targetId = roomIdToJoin || selectedRoom?.id || selectedRoomId;
+    const effectivePasscode = passcodeOverride !== undefined ? passcodeOverride : passcode;
     setError(null);
     setJoining(true);
-    const res = await onJoinRoom(targetId, { name: cleanName, avatarColor }, passcode);
+    const res = await onJoinRoom(targetId, { name: cleanName, avatarColor }, effectivePasscode);
     setJoining(false);
     if (!res.ok) {
       setError(res.error || 'Could not join room.');
@@ -173,24 +180,25 @@ export function JoinScreen({
     e.preventDefault();
     if (!newRoomName.trim()) return;
     setError(null);
-    const res = await onCreateRoom(newRoomName, newRoomDesc, newRoomPass);
+    const createdPass = newRoomPass;
+    const res = await onCreateRoom(newRoomName, newRoomDesc, createdPass);
     if (!res.ok || !res.room) {
       setError(res.error || 'Failed to create room.');
       return;
     }
     setSelectedRoomId(res.room.id);
-    setPasscode(newRoomPass);
+    setPasscode(createdPass);
     setShowCreate(false);
     setNewRoomName('');
     setNewRoomDesc('');
     setNewRoomPass('');
-    if (name.trim()) {
-      await handleJoin(res.room.id);
+    if (name.trim().length >= 2) {
+      await handleJoin(res.room.id, createdPass);
     }
   };
 
   return (
-    <div className="min-h-screen w-full wl-bg-ambient flex flex-col items-center justify-center p-4 overflow-y-auto relative">
+    <div className="min-h-screen w-full wl-bg-ambient flex flex-col items-center justify-center p-4 overflow-y-auto relative wl-animate-page">
       {onOpenThemePicker && (
         <button
           type="button"

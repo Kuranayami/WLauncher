@@ -27,12 +27,16 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setName(profile.name);
-      setAvatarColor(profile.avatarColor);
-      setError(null);
-    }
-  }, [open, profile.name, profile.avatarColor]);
+    if (!open) return;
+    setName(profile.name);
+    setAvatarColor(profile.avatarColor);
+    setError(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, profile.name, profile.avatarColor, onClose]);
 
   if (!open) return null;
 
@@ -57,12 +61,12 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 wl-animate-fade"
     >
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md wl-bg-panel border rounded-3xl shadow-2xl overflow-hidden"
+        className="w-full max-w-md wl-bg-panel border rounded-3xl shadow-2xl overflow-hidden wl-animate-modal"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2.5">

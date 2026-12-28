@@ -56,9 +56,20 @@ export function MediaPickerModal({
   // Direct URL state
   const [urlTitle, setUrlTitle] = useState('');
   const [directUrl, setDirectUrl] = useState('');
+  const [urlError, setUrlError] = useState<string | null>(null);
 
   // Upload state
   const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   const base = getApiBaseUrl(serverUrl);
 
@@ -125,6 +136,11 @@ export function MediaPickerModal({
   const handleDirectUrl = (mode: 'play' | 'queue') => {
     const cleanUrl = directUrl.trim();
     if (!cleanUrl) return;
+    if (!/^https?:\/\/.+/i.test(cleanUrl)) {
+      setUrlError('Please enter a valid http:// or https:// video stream URL.');
+      return;
+    }
+    setUrlError(null);
     const item: MediaItem = {
       id: `url-${Date.now()}`,
       title: urlTitle.trim() || cleanUrl.split('/').pop()?.split('?')[0] || 'Direct Stream',
@@ -144,27 +160,40 @@ export function MediaPickerModal({
 
   const handleUpload = async (file: File, mode: 'play' | 'queue') => {
     setUploading(true);
+    setUploadError(null);
     try {
       const form = new FormData();
       form.append('file', file);
       const res = await fetch(`${base}/api/media/upload`, { method: 'POST', body: form });
-      if (!res.ok) return;
-      const media: MediaItem = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setUploadError(data.error || 'Upload failed (only host PC can upload video files).');
+        return;
+      }
+      const media: MediaItem = data;
       if (mode === 'play') onPlayNow(media);
       else onAddQueue(media);
       onClose();
+    } catch {
+      setUploadError('Could not upload file to host server.');
     } finally {
       setUploading(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl bg-[#121521] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 wl-animate-fade"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl wl-bg-panel border rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh] wl-animate-modal"
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <Film className="w-5 h-5 text-violet-400" />
+            <Film className="w-5 h-5 wl-accent-text" />
             <div>
               <h3 className="text-sm font-bold text-white">Load Anime or Movie</h3>
               <p className="text-[11px] text-slate-400">
@@ -346,16 +375,22 @@ export function MediaPickerModal({
                 <input
                   type="url"
                   value={directUrl}
-                  onChange={(e) => setDirectUrl(e.target.value)}
+                  onChange={(e) => {
+                    setDirectUrl(e.target.value);
+                    if (urlError) setUrlError(null);
+                  }}
                   placeholder="https://example.com/video.mp4"
-                  className="w-full bg-[#0b0d14] border border-white/10 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-violet-500"
+                  className="w-full wl-bg-input border rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-white/30"
                 />
+                {urlError && (
+                  <p className="text-[11px] text-rose-300">{urlError}</p>
+                )}
                 <div className="flex gap-2">
                   <button
                     type="button"
                     disabled={!directUrl.trim()}
                     onClick={() => handleDirectUrl('play')}
-                    className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2 rounded-xl wl-btn-accent disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     Play Now
@@ -394,7 +429,7 @@ export function MediaPickerModal({
                             onPlayNow({ ...s, addedBy: userName });
                             onClose();
                           }}
-                          className="flex-1 py-1.5 rounded-lg bg-violet-600/90 hover:bg-violet-500 text-[11px] font-semibold text-white cursor-pointer"
+                          className="flex-1 py-1.5 rounded-lg wl-btn-accent text-[11px] font-semibold cursor-pointer"
                         >
                           Watch Now
                         </button>
@@ -417,15 +452,18 @@ export function MediaPickerModal({
           )}
 
           {tab === 'upload' && (
-            <div className="py-8 text-center border-2 border-dashed border-white/15 rounded-2xl bg-[#0b0d14]/60">
-              <Upload className="w-8 h-8 text-violet-400 mx-auto mb-3" />
+            <div className="py-8 text-center border-2 border-dashed border-white/15 rounded-2xl wl-bg-input">
+              <Upload className="w-8 h-8 wl-accent-text mx-auto mb-3" />
               <p className="text-sm font-semibold text-white mb-1">
                 {uploading ? 'Uploading to host server...' : 'Upload an MP4 / MKV / WebM file'}
               </p>
               <p className="text-xs text-slate-400 mb-4">
                 Uploaded videos are saved on the host server and streamed to everyone in sync.
               </p>
-              <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer">
+              {uploadError && (
+                <p className="text-xs text-rose-300 mb-3 px-4">{uploadError}</p>
+              )}
+              <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl wl-btn-accent text-xs font-semibold cursor-pointer">
                 <Upload className="w-3.5 h-3.5" />
                 Choose File
                 <input
