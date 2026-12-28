@@ -516,9 +516,11 @@ export class MediaManager {
       return;
     }
 
-    const query = req.query as { mode?: string; start?: string; audio?: string };
+    const query = req.query as { mode?: string; start?: string; audio?: string; force?: string };
     const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
-    const mode = query.mode || (audioIdx !== null ? 'remux' : undefined);
+    const rawMode = query.mode || (audioIdx !== null ? 'remux' : undefined);
+    const isAndroidUa = /Android/i.test(String(req.headers['user-agent'] || ''));
+    const mode = rawMode === 'remux' && isAndroidUa && query.force !== '1' ? 'transcode' : rawMode;
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
       const parsedStart = Number(query.start ?? 0);
@@ -538,7 +540,18 @@ export class MediaManager {
         }
         args.push('-ss', String(startSec));
       }
-      args.push('-i', entry.filePath, '-sn', '-dn', '-fflags', '+discardcorrupt', '-avoid_negative_ts', 'make_zero');
+      args.push(
+        '-i',
+        entry.filePath,
+        '-sn',
+        '-dn',
+        '-fflags',
+        '+discardcorrupt',
+        '-avoid_negative_ts',
+        'make_zero',
+        '-max_interleave_delta',
+        '0'
+      );
       if (audioIdx !== null && audioIdx >= 0 && audioIdx <= 64) {
         args.push('-map', '0:v:0', '-map', `0:${audioIdx}`);
       } else {
@@ -552,7 +565,7 @@ export class MediaManager {
           '-c:a',
           'aac',
           '-af',
-          'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
+          'aresample=async=1:min_hard_comp=0.100000',
           '-b:a',
           '192k',
           '-ac',
@@ -562,7 +575,9 @@ export class MediaManager {
           '-muxpreload',
           '0',
           '-movflags',
-          'frag_keyframe+empty_moov+default_base_moof',
+          'frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets',
+          '-frag_duration',
+          '1000000',
           '-f',
           'mp4',
           'pipe:1'
@@ -575,14 +590,30 @@ export class MediaManager {
           'libx264',
           '-preset',
           'ultrafast',
+          '-tune',
+          'zerolatency',
+          '-profile:v',
+          'main',
+          '-bf',
+          '0',
+          '-g',
+          '48',
+          '-sc_threshold',
+          '0',
           '-crf',
-          '23',
+          '24',
+          '-maxrate',
+          '2500k',
+          '-bufsize',
+          '5000k',
           '-pix_fmt',
           'yuv420p',
+          '-fps_mode',
+          'cfr',
           '-c:a',
           'aac',
           '-af',
-          'aresample=async=1:first_pts=0',
+          'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
           '-b:a',
           '128k',
           '-ac',
@@ -593,6 +624,8 @@ export class MediaManager {
           '0',
           '-movflags',
           'frag_keyframe+empty_moov+default_base_moof',
+          '-frag_duration',
+          '1000000',
           '-f',
           'mp4',
           'pipe:1'

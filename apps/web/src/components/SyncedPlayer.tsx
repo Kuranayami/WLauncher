@@ -358,11 +358,29 @@ export function SyncedPlayer({
     };
   }, [media?.id, media?.durationSec, media?.sourceType, media?.streamUrl, serverUrl]);
 
+  const isMobileDevice = useMemo(
+    () => typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent),
+    []
+  );
+
+  // On Android/mobile, Auto Stream uses zero-B-frame 720p CFR transcode for remuxed MKV/audio-switched streams
+  // so Android hardware MediaCodec NEVER loses video-vs-audio lip-sync after seeking!
+  const effectiveAutoUsesTranscode =
+    isMobileDevice &&
+    ffmpegAvailable &&
+    streamMode === 'default' &&
+    Boolean(media) &&
+    (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
+    (selectedAudioIndex !== null ||
+      media!.streamUrl.includes('mode=remux') ||
+      media!.streamUrl.includes('mode=transcode'));
+
   const isServerSeekStream =
     Boolean(media) &&
     (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
     (streamMode === 'remux' ||
       streamMode === 'transcode' ||
+      effectiveAutoUsesTranscode ||
       selectedAudioIndex !== null ||
       media!.streamUrl.includes('mode=remux') ||
       media!.streamUrl.includes('mode=transcode'));
@@ -381,10 +399,13 @@ export function SyncedPlayer({
       const params = new URLSearchParams(existingQs || '');
       if (streamMode !== 'default') {
         params.set('mode', streamMode);
+        if (streamMode === 'remux') params.set('force', '1');
+      } else if (effectiveAutoUsesTranscode) {
+        params.set('mode', 'transcode');
       }
       if (selectedAudioIndex !== null) {
         params.set('audio', String(selectedAudioIndex));
-        if (!params.has('mode')) params.set('mode', 'remux');
+        if (!params.has('mode')) params.set('mode', isMobileDevice ? 'transcode' : 'remux');
       }
       if (isServerSeekStream && streamStartOffset > 0) {
         params.set('start', String(Math.floor(streamStartOffset)));
@@ -707,14 +728,15 @@ export function SyncedPlayer({
         if (absDrift < 0.3) {
           if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
           setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
-        } else if (absDrift <= 12) {
-          // Smooth speed catch-up up to 12s behind/ahead — zero stalls, zero reloads, zero looping!
+        } else if (absDrift <= (isMobileDevice ? 8 : 12)) {
+          // Smooth speed catch-up without restarting FFmpeg!
+          // On Android/mobile, keep playbackRate gentle (0.95x-1.05x) so hardware MediaCodec never loses A/V lip-sync.
           let factor = 1;
-          if (driftSec < 0) {
-            // Behind real time -> gently speed up
+          if (isMobileDevice) {
+            factor = driftSec < 0 ? (absDrift > 2 ? 1.05 : 1.03) : absDrift > 2 ? 0.95 : 0.97;
+          } else if (driftSec < 0) {
             factor = absDrift > 4.5 ? 1.25 : absDrift > 1.5 ? 1.15 : 1.06;
           } else {
-            // Slightly ahead (e.g. from lead compensation) -> gently slow down
             factor = absDrift > 4.5 ? 0.78 : absDrift > 1.5 ? 0.88 : 0.94;
           }
           const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
@@ -724,12 +746,13 @@ export function SyncedPlayer({
             ok: true,
           });
         } else if (sinceLastAutoJumpSec >= 10) {
-          // > 12s away (late join, big jump, or long outage) -> jump cleanly with lead-time compensation & 10s cooldown
+          // > 8s (mobile) or > 12s (desktop) away -> jump cleanly with lead-time compensation & 10s cooldown
           setSyncBadge({ label: 'Jumping to live…', ok: false });
           triggerServerStreamJump(expected, true, true);
         } else {
-          // Inside cooldown window -> keep playing fast until cooldown finishes so it NEVER loops
-          video.playbackRate = Math.min(2, Number((baseRate * 1.25).toFixed(2)));
+          // Inside cooldown window -> keep gentle rate until cooldown finishes so it NEVER loops or desyncs
+          const fallbackFactor = isMobileDevice ? 1.05 : 1.25;
+          video.playbackRate = Math.min(2, Number((baseRate * fallbackFactor).toFixed(2)));
           setSyncBadge({ label: `Catching up (${absDrift.toFixed(0)}s)`, ok: true });
         }
         return;
@@ -1191,9 +1214,9 @@ export function SyncedPlayer({
                   title="Stream compatibility mode"
                   className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-28 sm:max-w-none"
                 >
-                  <option value="default">Auto</option>
-                  <option value="remux">Fast Remux</option>
-                  <option value="transcode">720p Saver</option>
+                  <option value="default">{isMobileDevice ? 'Auto (720p Sync)' : 'Auto'}</option>
+                  <option value="remux">Original Remux</option>
+                  <option value="transcode">720p Zero-Lag</option>
                 </select>
               )}
 

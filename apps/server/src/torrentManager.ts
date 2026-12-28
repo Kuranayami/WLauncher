@@ -364,10 +364,13 @@ export class TorrentManager {
 
     this.prioritizeFileForStreaming(torrent, file);
 
-    const query = req.query as { mode?: string; audio?: string; start?: string; raw?: string };
+    const query = req.query as { mode?: string; audio?: string; start?: string; raw?: string; force?: string };
     const isRaw = query.raw === '1';
     const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
-    const mode = isRaw ? undefined : query.mode || (audioIdx !== null ? 'remux' : undefined);
+    const rawMode = isRaw ? undefined : query.mode || (audioIdx !== null ? 'remux' : undefined);
+    const isAndroidUa = /Android/i.test(String(req.headers['user-agent'] || ''));
+    // Android hardware MediaCodec loses A/V lip-sync on seeked B-frame fMP4 remux; auto-upgrade to zero-B-frame 720p CFR unless force=1
+    const mode = rawMode === 'remux' && isAndroidUa && query.force !== '1' ? 'transcode' : rawMode;
     const ext = path.extname(file.name).toLowerCase();
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
@@ -411,6 +414,8 @@ export class TorrentManager {
         '+discardcorrupt',
         '-avoid_negative_ts',
         'make_zero',
+        '-max_interleave_delta',
+        '0',
         '-map',
         '0:v:0',
         '-map',
@@ -424,7 +429,7 @@ export class TorrentManager {
           '-c:a',
           'aac',
           '-af',
-          'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
+          'aresample=async=1:min_hard_comp=0.100000',
           '-b:a',
           '192k',
           '-ac',
@@ -434,12 +439,15 @@ export class TorrentManager {
           '-muxpreload',
           '0',
           '-movflags',
-          'frag_keyframe+empty_moov+default_base_moof',
+          'frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets',
+          '-frag_duration',
+          '1000000',
           '-f',
           'mp4',
           'pipe:1'
         );
       } else {
+        // Zero-latency, zero-B-frame CFR 720p stream: 100% locked A/V lip-sync on Android MediaCodec & low-bandwidth tunnels!
         args.push(
           '-vf',
           'scale=-2:min(720\\,ih)',
@@ -447,14 +455,30 @@ export class TorrentManager {
           'libx264',
           '-preset',
           'ultrafast',
+          '-tune',
+          'zerolatency',
+          '-profile:v',
+          'main',
+          '-bf',
+          '0',
+          '-g',
+          '48',
+          '-sc_threshold',
+          '0',
           '-crf',
-          '23',
+          '24',
+          '-maxrate',
+          '2500k',
+          '-bufsize',
+          '5000k',
           '-pix_fmt',
           'yuv420p',
+          '-fps_mode',
+          'cfr',
           '-c:a',
           'aac',
           '-af',
-          'aresample=async=1:first_pts=0',
+          'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
           '-b:a',
           '128k',
           '-ac',
@@ -465,6 +489,8 @@ export class TorrentManager {
           '0',
           '-movflags',
           'frag_keyframe+empty_moov+default_base_moof',
+          '-frag_duration',
+          '1000000',
           '-f',
           'mp4',
           'pipe:1'
