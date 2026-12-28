@@ -137,7 +137,7 @@ function PeerTile({
         />
       )}
       {!hasLiveVideo && (
-        <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-[radial-gradient(circle_at_center,_rgba(124,92,255,0.16),_#10131e_70%)]">
+        <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center wl-bg-elevated">
           <div
             className={`rounded-full flex items-center justify-center font-bold text-white shadow-lg transition-transform ${
               isSpeaking ? 'scale-105 ring-4 ring-emerald-400/40' : ''

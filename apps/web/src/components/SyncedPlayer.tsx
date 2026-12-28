@@ -1100,7 +1100,7 @@ export function SyncedPlayer({
 
           {/* Top Cinema Glass HUD (responsive 2-row stack on phones, single-row on desktop — zero overlap!) */}
           <div
-            className={`absolute top-0 inset-x-0 px-2.5 sm:px-4 py-2 sm:py-3 bg-gradient-to-b from-black/90 via-black/60 to-transparent flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 transition-opacity duration-200 ${
+            className={`absolute top-0 inset-x-0 px-2.5 sm:px-4 py-2 sm:py-3 bg-black/75 backdrop-blur-md border-b border-white/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 transition-opacity duration-200 ${
               showControls || playback.status === 'paused' ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
@@ -1566,7 +1566,7 @@ export function SyncedPlayer({
 
           {/* Bottom Cinema Controls */}
           <div
-            className={`absolute bottom-0 inset-x-0 px-2.5 sm:px-4 pb-2.5 sm:pb-3.5 pt-8 sm:pt-12 bg-gradient-to-t from-black/95 via-black/70 to-transparent transition-opacity duration-200 ${
+            className={`absolute bottom-0 inset-x-0 px-2.5 sm:px-4 py-2.5 sm:py-3 bg-black/80 backdrop-blur-md border-t border-white/10 transition-opacity duration-200 ${
               showControls || playback.status === 'paused' ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >

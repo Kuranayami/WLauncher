@@ -69,10 +69,7 @@
 }
 
 .wl-bg-ambient {
-  background:
-    radial-gradient(ellipse 65% 40% at 30% 0%, var(--wl-ambient), transparent 60%),
-    radial-gradient(ellipse 50% 35% at 85% 10%, var(--wl-ambient-2), transparent 55%),
-    var(--wl-bg-app);
+  background-color: var(--wl-bg-app);
 }
 
 .wl-bg-rail {
@@ -272,22 +269,17 @@ video::cue {
   animation: floatUpReaction 2.6s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-@keyframes shimmer {
-  0% {
-    background-position: -200% 0;
-  }
+@keyframes wlSkeletonPulse {
+  0%,
   100% {
-    background-position: 200% 0;
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
   }
 }
 
 .skeleton-shimmer {
-  background: linear-gradient(
-    90deg,
-    rgba(255, 255, 255, 0.03) 25%,
-    rgba(255, 255, 255, 0.08) 50%,
-    rgba(255, 255, 255, 0.03) 75%
-  );
-  background-size: 200% 100%;
-  animation: shimmer 1.6s infinite linear;
+  background-color: rgba(255, 255, 255, 0.07);
+  animation: wlSkeletonPulse 1.4s ease-in-out infinite;
 }

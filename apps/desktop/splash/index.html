@@ -44,17 +44,16 @@
         gap: 18px;
       }
       .logo {
-        width: 64px;
-        height: 64px;
-        border-radius: 16px;
-        background: #ffffff;
+        width: 68px;
+        height: 68px;
+        border-radius: 18px;
+        background: #f4f4f5;
         color: #09090b;
         display: flex;
         align-items: center;
         justify-content: center;
-        font-weight: 900;
-        font-size: 30px;
-        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
       }
       h1 { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
       p { font-size: 13px; color: #a1a1aa; }
@@ -92,12 +91,13 @@
         padding: 8px 16px;
         border-radius: 10px;
         border: none;
-        background: #7c3aed;
-        color: white;
-        font-weight: 600;
+        background: #f4f4f5;
+        color: #09090b;
+        font-weight: 700;
         font-size: 12px;
         cursor: pointer;
       }
+      .btn:hover { background: #ffffff; }
     </style>
   </head>
   <body>
@@ -114,7 +114,11 @@
       </div>
     </div>
     <div class="main">
-      <div class="logo">W</div>
+      <div class="logo">
+        <svg width="42" height="42" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M112 152 H174 L212 296 L246 184 H266 L300 296 L338 152 H400 L336 364 H276 L256 292 L236 364 H176 Z" fill="#09090B" />
+        </svg>
+      </div>
       <div style="text-align:center;">
         <h1>WLauncher</h1>
         <p id="status">Starting localhost watch-together server...</p>

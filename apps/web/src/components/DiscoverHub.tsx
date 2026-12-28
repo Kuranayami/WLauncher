@@ -375,8 +375,7 @@ export function DiscoverHub({
               className="absolute inset-0 w-full h-full object-cover opacity-45 group-hover:scale-[1.02] transition duration-700"
             />
           )}
-          <div className="absolute inset-0 bg-gradient-to-t from-[#080a10] via-[#080a10]/70 to-transparent" />
-          <div className="absolute inset-0 bg-gradient-to-r from-[#080a10]/90 via-[#080a10]/35 to-transparent" />
+          <div className="absolute inset-0 bg-black/65" />
           <div className="relative p-6 lg:p-7 max-w-2xl space-y-3">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full wl-btn-accent shadow">
@@ -577,8 +576,8 @@ export function DiscoverHub({
                       </div>
                     )}
 
-                    {/* Subtle dark hover scrim + quick stream CTA */}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent opacity-60 group-hover:opacity-90 transition" />
+                    {/* Clean flat dark scrim on hover (no gradients) */}
+                    <div className="absolute inset-0 bg-black/25 group-hover:bg-black/50 transition" />
 
                     {item.score && (
                       <span className="absolute top-2 left-2 px-2 py-0.5 rounded-lg bg-black/75 backdrop-blur-md text-[10px] font-bold text-amber-300 border border-white/10 flex items-center gap-0.5">
@@ -705,13 +704,7 @@ export function DiscoverHub({
                     className="w-full h-full object-cover opacity-60"
                   />
                 )}
-                <div
-                  className="absolute inset-0"
-                  style={{
-                    background:
-                      'linear-gradient(to top, var(--wl-bg-panel) 4%, color-mix(in srgb, var(--wl-bg-panel) 50%, transparent) 55%, rgba(0,0,0,0.2) 100%)',
-                  }}
-                />
+                <div className="absolute inset-0 bg-black/45 border-b border-white/10" />
                 <button
                   type="button"
                   onClick={() => setSelected(null)}
