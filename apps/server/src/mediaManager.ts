@@ -327,7 +327,8 @@ export class MediaManager {
     }
 
     const query = req.query as { offset?: string };
-    const offsetSec = Math.max(0, Number(query.offset ?? 0) || 0);
+    const parsedOffset = Number(query.offset ?? 0);
+    const offsetSec = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.min(86400, parsedOffset) : 0;
     const cacheKey = `${mediaId}:${streamIndex}`;
     const cached = this.embeddedSubCache.get(cacheKey);
     if (cached) {
@@ -520,7 +521,8 @@ export class MediaManager {
     const mode = query.mode || (audioIdx !== null ? 'remux' : undefined);
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
-      const startSec = Math.max(0, Number(query.start ?? 0) || 0);
+      const parsedStart = Number(query.start ?? 0);
+      const startSec = Number.isFinite(parsedStart) && parsedStart > 0 ? Math.min(86400, parsedStart) : 0;
       const args: string[] = [
         '-hide_banner',
         '-loglevel',
@@ -683,7 +685,8 @@ export class MediaManager {
     }
 
     const query = req.query as { format?: string; offset?: string };
-    const offsetSec = Math.max(0, Number(query.offset ?? 0) || 0);
+    const parsedOffset = Number(query.offset ?? 0);
+    const offsetSec = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.min(86400, parsedOffset) : 0;
     const raw = fs.readFileSync(sub.filePath, 'utf-8');
 
     if (query.format === 'vtt') {

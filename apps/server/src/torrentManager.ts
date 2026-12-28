@@ -84,11 +84,13 @@ export class TorrentManager {
 
     const torrent = await this.client.get(infoHash);
     if (!torrent) return {};
+    if (!Number.isInteger(fileIndex) || fileIndex < 0 || fileIndex >= torrent.files.length) return {};
     const file = torrent.files[fileIndex];
     if (!file) return {};
     this.prioritizeFileForStreaming(torrent, file);
 
-    const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${infoHash}/files/${fileIndex}/stream?raw=1`;
+    const safeHash = encodeURIComponent(torrent.infoHash);
+    const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${safeHash}/files/${fileIndex}/stream?raw=1`;
     try {
       const { stdout } = await execFileAsync(
         this.ffprobePath,
@@ -370,8 +372,10 @@ export class TorrentManager {
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
-      const startSec = Math.max(0, Number(query.start ?? 0) || 0);
-      const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${infoHash}/files/${fileIndex}/stream?raw=1`;
+      const parsedStart = Number(query.start ?? 0);
+      const startSec = Number.isFinite(parsedStart) && parsedStart > 0 ? Math.min(86400, parsedStart) : 0;
+      const safeHash = encodeURIComponent(torrent.infoHash);
+      const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${safeHash}/files/${fileIndex}/stream?raw=1`;
       const targetAudio = audioIdx !== null && audioIdx >= 0 && audioIdx <= 16 ? audioIdx : 0;
 
       const args: string[] = [
@@ -575,7 +579,8 @@ export class TorrentManager {
     const raw = Buffer.concat(chunks).toString('utf-8');
     const ext = path.extname(file.name).toLowerCase();
     const query = req.query as { format?: string; offset?: string };
-    const offsetSec = Math.max(0, Number(query.offset ?? 0) || 0);
+    const parsedOffset = Number(query.offset ?? 0);
+    const offsetSec = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.min(86400, parsedOffset) : 0;
 
     if (query.format === 'vtt') {
       let vtt = raw;

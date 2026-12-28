@@ -423,10 +423,14 @@ export class ProviderManager {
           const found = await this.searchSingleProvider(provider, cleanQuery);
           results.push(...found);
         } catch (err) {
+          const safeMsg = ((err as Error).message || 'Search failed').replace(
+            /apikey=[^&\s]+/gi,
+            'apikey=REDACTED'
+          );
           providerErrors.push({
             providerId: provider.id,
             providerName: provider.name,
-            error: (err as Error).message || 'Search failed',
+            error: safeMsg,
           });
         }
       })
