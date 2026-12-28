@@ -93,5 +93,17 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: WLauncher ${{ github.ref_name }}
+          generate_release_notes: false
+          append_body: false
+          body: |
+            ## WLauncher ${{ github.ref_name }}
+
+            Self-hosted localhost watch-together platform for anime & movies with synchronized playback, WebRTC voice & video calls, live chat, Seanime-style Discover, Torrent Browser & Magnet Streamer, Windows 11 desktop app, and Android APK.
+
+            ### Downloads
+            - **Windows 11 Installer:** `WLauncher_*_x64-setup.exe` (or `.msi`) — self-contained, auto-starts the local server & Prowlarr.
+            - **Android App:** `WLauncher-android.apk` — connect to your host PC via Invite Link or QR code.
+
+            **Full Changelog:** https://github.com/Kuranayami/WLauncher/commits/${{ github.ref_name }}
           files: release-assets/*

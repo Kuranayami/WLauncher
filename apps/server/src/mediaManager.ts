@@ -531,9 +531,12 @@ export class MediaManager {
         '1500000',
       ];
       if (startSec > 0) {
+        if (mode === 'remux') {
+          args.push('-noaccurate_seek');
+        }
         args.push('-ss', String(startSec));
       }
-      args.push('-i', entry.filePath, '-sn', '-dn', '-fflags', '+genpts+discardcorrupt', '-avoid_negative_ts', 'make_zero');
+      args.push('-i', entry.filePath, '-sn', '-dn', '-fflags', '+discardcorrupt', '-avoid_negative_ts', 'make_zero');
       if (audioIdx !== null && audioIdx >= 0 && audioIdx <= 64) {
         args.push('-map', '0:v:0', '-map', `0:${audioIdx}`);
       } else {
@@ -546,6 +549,8 @@ export class MediaManager {
           'copy',
           '-c:a',
           'aac',
+          '-af',
+          'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
           '-b:a',
           '192k',
           '-ac',
@@ -574,6 +579,8 @@ export class MediaManager {
           'yuv420p',
           '-c:a',
           'aac',
+          '-af',
+          'aresample=async=1:first_pts=0',
           '-b:a',
           '128k',
           '-ac',

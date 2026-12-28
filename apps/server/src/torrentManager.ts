@@ -392,6 +392,10 @@ export class TorrentManager {
         '1500000',
       ];
       if (startSec > 0) {
+        // For -c:v copy (remux), -noaccurate_seek keeps video & audio locked to the exact same keyframe (zero A/V lip-sync drift!)
+        if (mode === 'remux') {
+          args.push('-noaccurate_seek');
+        }
         args.push('-ss', String(startSec));
       }
       args.push(
@@ -400,7 +404,7 @@ export class TorrentManager {
         '-sn',
         '-dn',
         '-fflags',
-        '+genpts+discardcorrupt',
+        '+discardcorrupt',
         '-avoid_negative_ts',
         'make_zero',
         '-map',
@@ -415,6 +419,8 @@ export class TorrentManager {
           'copy',
           '-c:a',
           'aac',
+          '-af',
+          'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
           '-b:a',
           '192k',
           '-ac',
@@ -443,6 +449,8 @@ export class TorrentManager {
           'yuv420p',
           '-c:a',
           'aac',
+          '-af',
+          'aresample=async=1:first_pts=0',
           '-b:a',
           '128k',
           '-ac',

@@ -662,8 +662,19 @@ export function TorrentsPanel({
                   ))}
               </select>
 
-              <div className="flex items-center wl-bg-input border rounded-lg overflow-hidden">
-                <span className="text-[10px] font-semibold text-zinc-400 pl-2 pr-1">EP</span>
+              <div className="flex items-center wl-bg-input border rounded-lg overflow-hidden px-1 gap-0.5">
+                <span className="text-[10px] font-semibold text-zinc-400 px-1">EP</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cur = Number(episodeFilter) || 1;
+                    setEpisodeFilter(String(Math.max(1, cur - 1)));
+                  }}
+                  className="w-5 h-5 rounded bg-white/8 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center justify-center cursor-pointer"
+                  aria-label="Previous episode"
+                >
+                  −
+                </button>
                 <input
                   type="number"
                   min={1}
@@ -677,8 +688,19 @@ export function TorrentsPanel({
                     }
                   }}
                   placeholder="Any"
-                  className="w-14 bg-transparent py-1 pr-2 text-[11px] text-white outline-none font-mono"
+                  className="w-10 bg-transparent py-1 text-center text-[11px] text-white outline-none font-mono"
                 />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const cur = Number(episodeFilter) || 0;
+                    setEpisodeFilter(String(Math.min(2000, cur + 1)));
+                  }}
+                  className="w-5 h-5 rounded bg-white/8 hover:bg-white/15 text-zinc-200 text-[11px] font-bold flex items-center justify-center cursor-pointer"
+                  aria-label="Next episode"
+                >
+                  +
+                </button>
               </div>
 
               {(seasonFilter !== 'all' || episodeFilter.trim() !== '') && (
@@ -883,12 +905,12 @@ export function TorrentsPanel({
               <Server className="w-8 h-8 text-slate-600 mx-auto" />
               <p className="text-sm font-semibold text-slate-200">No Torrent Sources Activated</p>
               <p className="text-xs text-slate-400">
-                Activate built-in sources or connect your own Jackett / Prowlarr Torznab or RSS feeds.
+                Sync your local Prowlarr / Jackett indexers or add a Torznab / RSS feed in the Sources tab.
               </p>
               <button
                 type="button"
                 onClick={() => setSubTab('sources')}
-                className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer"
+                className="px-4 py-2 rounded-xl wl-btn-accent text-xs font-semibold cursor-pointer"
               >
                 Open Sources Manager
               </button>

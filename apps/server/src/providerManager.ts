@@ -21,16 +21,7 @@ interface StoredProvider {
   description?: string;
 }
 
-const DEFAULT_PROVIDERS: StoredProvider[] = [
-  {
-    id: 'builtin-archive-open',
-    name: 'Open Cinema & Public Domain (Internet Archive)',
-    type: 'archive-open',
-    enabled: true,
-    builtIn: true,
-    description: 'Built-in legal open-source & public-domain movies/animation with .torrent links — ready out of the box.',
-  },
-];
+const DEFAULT_PROVIDERS: StoredProvider[] = [];
 
 function detectQuality(title: string): TorrentSearchResult['quality'] {
   const t = title.toLowerCase();
@@ -201,13 +192,12 @@ export class ProviderManager {
     try {
       if (fs.existsSync(this.storePath)) {
         const loaded = JSON.parse(fs.readFileSync(this.storePath, 'utf-8')) as StoredProvider[];
-        if (Array.isArray(loaded) && loaded.length > 0) {
-          this.providers = loaded;
-          // Ensure built-in provider always exists
-          for (const def of DEFAULT_PROVIDERS) {
-            if (!this.providers.some((p) => p.id === def.id)) {
-              this.providers.unshift({ ...def });
-            }
+        if (Array.isArray(loaded)) {
+          // Strip legacy removed archive-open provider if present in existing user config
+          const cleaned = loaded.filter((p) => p.id !== 'builtin-archive-open' && p.type !== 'archive-open');
+          this.providers = cleaned;
+          if (cleaned.length !== loaded.length) {
+            this.save();
           }
           return;
         }
@@ -456,10 +446,6 @@ export class ProviderManager {
     provider: StoredProvider,
     query: string
   ): Promise<TorrentSearchResult[]> {
-    if (provider.type === 'archive-open') {
-      return this.searchArchiveOpen(provider, query);
-    }
-
     if (provider.type === 'torznab') {
       if (!provider.url) throw new Error('Missing Torznab URL');
       const u = new URL(provider.url);
@@ -494,67 +480,5 @@ export class ProviderManager {
     }
 
     return [];
-  }
-
-  private async searchArchiveOpen(
-    provider: StoredProvider,
-    query: string
-  ): Promise<TorrentSearchResult[]> {
-    const baseFilter = 'mediatype:movies AND format:"Archive BitTorrent"';
-    const qExpr = query
-      ? `(${query.replace(/["()]/g, ' ')}) AND ${baseFilter}`
-      : `(animation OR anime OR blender OR sci-fi) AND ${baseFilter}`;
-
-    const u = new URL('https://archive.org/advancedsearch.php');
-    u.searchParams.set('q', qExpr);
-    u.searchParams.append('fl[]', 'identifier');
-    u.searchParams.append('fl[]', 'title');
-    u.searchParams.append('fl[]', 'downloads');
-    u.searchParams.append('fl[]', 'item_size');
-    u.searchParams.append('fl[]', 'publicdate');
-    u.searchParams.append('sort[]', 'downloads desc');
-    u.searchParams.set('rows', '18');
-    u.searchParams.set('page', '1');
-    u.searchParams.set('output', 'json');
-
-    const res = await fetch(u.toString(), {
-      headers: { Accept: 'application/json', 'User-Agent': 'WLauncher/0.2' },
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!res.ok) throw new Error(`Internet Archive returned HTTP ${res.status}`);
-
-    const json = (await res.json()) as {
-      response?: {
-        docs?: Array<{
-          identifier: string;
-          title?: string;
-          downloads?: number;
-          item_size?: number;
-          publicdate?: string;
-        }>;
-      };
-    };
-
-    const docs = json.response?.docs ?? [];
-    return docs
-      .filter((d) => Boolean(d.identifier))
-      .map((d) => {
-        const title = d.title || d.identifier;
-        const torrentUrl = `https://archive.org/download/${encodeURIComponent(d.identifier)}/${encodeURIComponent(d.identifier)}_archive.torrent`;
-        return {
-          id: `${provider.id}:${d.identifier}`,
-          providerId: provider.id,
-          providerName: provider.name,
-          title,
-          magnetOrUrl: torrentUrl,
-          sizeBytes: typeof d.item_size === 'number' ? d.item_size : undefined,
-          seeders: typeof d.downloads === 'number' ? Math.min(999, Math.max(1, Math.round(d.downloads / 500))) : undefined,
-          publishedAt: d.publicdate,
-          quality: detectQuality(title),
-          audioTag: detectAudioTag(title),
-          category: 'Open Media',
-          infoUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
-        };
-      });
   }
 }

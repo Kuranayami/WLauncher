@@ -1352,28 +1352,65 @@ export function SyncedPlayer({
                     className="w-full bg-[#09090b] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/40"
                   />
                   <div className="grid grid-cols-2 gap-2">
-                    <label className="flex items-center justify-between gap-1.5 bg-[#09090b] border border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-300">
-                      <span>Season</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={50}
-                        value={pickerSeason}
-                        onChange={(e) => setPickerSeason(Math.max(1, Number(e.target.value) || 1))}
-                        className="w-12 bg-transparent text-right font-mono text-white outline-none"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between gap-1.5 bg-[#09090b] border border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-300">
-                      <span>Episode</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={2000}
-                        value={pickerEpisode}
-                        onChange={(e) => setPickerEpisode(Math.max(1, Number(e.target.value) || 1))}
-                        className="w-14 bg-transparent text-right font-mono text-white outline-none"
-                      />
-                    </label>
+                    <div className="flex items-center justify-between gap-1 bg-[#09090b] border border-white/15 rounded-xl px-2.5 py-1.5">
+                      <span className="text-[11px] font-medium text-zinc-400">Season</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setPickerSeason((s) => Math.max(1, s - 1))}
+                          className="w-6 h-6 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 text-xs font-bold flex items-center justify-center cursor-pointer transition"
+                          aria-label="Decrease season"
+                        >
+                          −
+                        </button>
+                        <input
+                          type="number"
+                          min={1}
+                          max={50}
+                          value={pickerSeason}
+                          onChange={(e) => setPickerSeason(Math.max(1, Number(e.target.value) || 1))}
+                          className="w-8 bg-transparent text-center font-mono text-xs font-bold text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setPickerSeason((s) => Math.min(50, s + 1))}
+                          className="w-6 h-6 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 text-xs font-bold flex items-center justify-center cursor-pointer transition"
+                          aria-label="Increase season"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-1 bg-[#09090b] border border-white/15 rounded-xl px-2.5 py-1.5">
+                      <span className="text-[11px] font-medium text-zinc-400">Episode</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setPickerEpisode((ep) => Math.max(1, ep - 1))}
+                          className="w-6 h-6 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 text-xs font-bold flex items-center justify-center cursor-pointer transition"
+                          aria-label="Decrease episode"
+                        >
+                          −
+                        </button>
+                        <input
+                          type="number"
+                          min={1}
+                          max={2000}
+                          value={pickerEpisode}
+                          onChange={(e) => setPickerEpisode(Math.max(1, Number(e.target.value) || 1))}
+                          className="w-9 bg-transparent text-center font-mono text-xs font-bold text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setPickerEpisode((ep) => Math.min(2000, ep + 1))}
+                          className="w-6 h-6 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 text-xs font-bold flex items-center justify-center cursor-pointer transition"
+                          aria-label="Increase episode"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
                   </div>
                   <button
                     type="submit"
