@@ -22,6 +22,7 @@ interface InternalRoom {
   createdBySocketId?: string;
   hostOnlyControl: boolean;
   waitForBuffering: boolean;
+  pausedForBuffering?: boolean;
   members: Map<string, RoomMember>;
   currentMedia: MediaItem | null;
   queue: MediaItem[];
@@ -443,8 +444,14 @@ export class RoomManager {
         : room.playback.playbackRate;
 
     let nextStatus = room.playback.status;
-    if (cmd.action === 'play') nextStatus = 'playing';
-    if (cmd.action === 'pause') nextStatus = 'paused';
+    if (cmd.action === 'play') {
+      nextStatus = 'playing';
+      room.pausedForBuffering = false;
+    }
+    if (cmd.action === 'pause') {
+      nextStatus = 'paused';
+      room.pausedForBuffering = false;
+    }
 
     room.playback = {
       mediaId: room.currentMedia?.id ?? null,
@@ -480,6 +487,7 @@ export class RoomManager {
     let playback: PlaybackState | undefined;
 
     if (room.waitForBuffering && isBuffering && room.playback.status === 'playing') {
+      room.pausedForBuffering = true;
       room.playback = {
         ...room.playback,
         status: 'paused',
@@ -488,6 +496,23 @@ export class RoomManager {
         updatedBy: `${member.name} (buffering)`,
       };
       playback = room.playback;
+    } else if (
+      room.waitForBuffering &&
+      !isBuffering &&
+      room.pausedForBuffering &&
+      room.playback.status === 'paused'
+    ) {
+      const stillBuffering = Array.from(room.members.values()).some((m) => m.isBuffering);
+      if (!stillBuffering) {
+        room.pausedForBuffering = false;
+        room.playback = {
+          ...room.playback,
+          status: 'playing',
+          updatedAtMs: Date.now(),
+          updatedBy: 'auto-resume',
+        };
+        playback = room.playback;
+      }
     }
 
     return { members: Array.from(room.members.values()), playback };

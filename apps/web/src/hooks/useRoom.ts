@@ -78,7 +78,7 @@ export function useRoom(serverUrl: string) {
 
     sock.on('room:state', (nextRoom, serverTimeMs) => {
       setRoom(nextRoom);
-      setClockOffsetMs(serverTimeMs - Date.now());
+      setClockOffsetMs((prev) => (prev === 0 ? serverTimeMs - Date.now() : prev));
     });
 
     sock.on('room:members', (members) => {
@@ -86,7 +86,7 @@ export function useRoom(serverUrl: string) {
     });
 
     sock.on('playback:sync', (playback, serverTimeMs) => {
-      setClockOffsetMs(serverTimeMs - Date.now());
+      setClockOffsetMs((prev) => (prev === 0 ? serverTimeMs - Date.now() : prev));
       setRoom((prev) => (prev ? { ...prev, playback } : prev));
     });
 

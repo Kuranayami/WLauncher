@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   HeadphoneOff,
   Headphones,
   Mic,
@@ -52,7 +54,7 @@ function PeerTile({ member, stream, isSelf, isSpeaking, deafened, compact }: Pee
         isSpeaking
           ? 'border-emerald-400 ring-2 ring-emerald-400/50 shadow-lg shadow-emerald-500/20'
           : 'border-white/10'
-      } ${compact ? 'w-44 h-28 shrink-0' : 'aspect-video w-full'}`}
+      } ${compact ? 'w-28 h-16 sm:w-44 sm:h-28 shrink-0' : 'aspect-video w-full'}`}
     >
       {hasLiveVideo ? (
         <video
@@ -67,7 +69,7 @@ function PeerTile({ member, stream, isSelf, isSpeaking, deafened, compact }: Pee
           <div
             className={`rounded-full flex items-center justify-center font-bold text-white shadow-lg transition-transform ${
               isSpeaking ? 'scale-105 ring-4 ring-emerald-400/40' : ''
-            } ${compact ? 'w-11 h-11 text-base' : 'w-16 h-16 text-xl'}`}
+            } ${compact ? 'w-8 h-8 text-xs sm:w-11 sm:h-11 sm:text-base' : 'w-16 h-16 text-xl'}`}
             style={{ backgroundColor: member.avatarColor }}
           >
             {member.name[0]?.toUpperCase() || '?'}
@@ -164,52 +166,66 @@ export function VideoCallPanel({
   onToggleVoiceDucking,
 }: VideoCallPanelProps) {
   const inCallMembers = members.filter((m) => m.inCall);
+  const [stripCollapsed, setStripCollapsed] = useState(false);
 
   return (
     <div
       className={`wl-bg-panel border-t flex flex-col ${
-        mode === 'grid' ? 'h-full p-4' : 'px-3 py-2.5'
+        mode === 'grid' ? 'h-full p-4' : 'px-2.5 sm:px-3 py-1.5 sm:py-2.5'
       }`}
     >
       {/* Top Bar / Call Controls */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
           <span
-            className={`w-2 h-2 rounded-full ${
+            className={`w-2 h-2 rounded-full shrink-0 ${
               inCallMembers.length > 0 ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'
             }`}
           />
-          <span className="text-xs font-semibold text-slate-200">
-            Voice & Video Call
-            <span className="text-slate-400 font-normal ml-1.5">
-              ({inCallMembers.length} {inCallMembers.length === 1 ? 'person' : 'people'} in call)
+          <span className="text-[11px] sm:text-xs font-semibold text-slate-200 truncate">
+            <span className="hidden sm:inline">Voice &amp; Video Call</span>
+            <span className="sm:hidden">Call</span>
+            <span className="text-slate-400 font-normal ml-1">
+              ({inCallMembers.length})
             </span>
           </span>
+          {mode === 'strip' && inCallMembers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setStripCollapsed((c) => !c)}
+              className="p-1 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white cursor-pointer"
+              title={stripCollapsed ? 'Show call tiles' : 'Hide call tiles (keep audio live)'}
+            >
+              {stripCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          )}
           {callError && (
-            <span className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-md">
+            <span className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded-md truncate">
               {callError}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           {!inCall ? (
             <>
               <button
                 type="button"
                 onClick={() => onJoinCall(false)}
-                className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                className="px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
               >
                 <PhoneCall className="w-3.5 h-3.5" />
-                Join Voice
+                <span className="hidden sm:inline">Join Voice</span>
+                <span className="sm:hidden">Voice</span>
               </button>
               <button
                 type="button"
                 onClick={() => onJoinCall(true)}
-                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-emerald-600/25 transition cursor-pointer"
+                className="px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] sm:text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-emerald-600/25 transition cursor-pointer"
               >
                 <Video className="w-3.5 h-3.5" />
-                Join Video Call
+                <span className="hidden sm:inline">Join Video Call</span>
+                <span className="sm:hidden">Video</span>
               </button>
             </>
           ) : (
@@ -294,13 +310,15 @@ export function VideoCallPanel({
         </div>
       </div>
 
-      {/* Participant Tiles */}
+      {/* Participant Tiles (always mounted when in call so audio keeps playing; visually hidden when collapsed) */}
       {inCallMembers.length > 0 ? (
         <div
           className={
             mode === 'grid'
               ? 'mt-4 flex-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 content-center max-w-5xl w-full mx-auto overflow-y-auto'
-              : 'mt-2.5 flex items-center gap-2.5 overflow-x-auto pb-0.5'
+              : stripCollapsed
+                ? 'sr-only'
+                : 'mt-1.5 sm:mt-2.5 flex items-center gap-2 overflow-x-auto pb-0.5'
           }
         >
           {inCallMembers.map((member) => {

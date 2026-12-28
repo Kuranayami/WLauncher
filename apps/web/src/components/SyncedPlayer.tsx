@@ -103,6 +103,16 @@ export function SyncedPlayer({
   const blobUrlRef = useRef<string | null>(null);
   const preloadAbortRef = useRef<AbortController | null>(null);
   const lastReportedPctRef = useRef<number>(-1);
+  const clockOffsetRef = useRef<number>(clockOffsetMs);
+  clockOffsetRef.current = clockOffsetMs;
+
+  // Zero-loop real-time sync tracking refs
+  const measuredLeadSecRef = useRef<number>(2.5);
+  const streamRequestedAtRef = useRef<number>(0);
+  const lastAutoStreamSeekAtRef = useRef<number>(0);
+  const lastPlaybackUpdatedAtRef = useRef<number>(0);
+  const lastProgressRef = useRef<{ time: number; atMs: number }>({ time: 0, atMs: Date.now() });
+  const waitingTimerRef = useRef<number | null>(null);
 
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -256,20 +266,41 @@ export function SyncedPlayer({
   }>({ status: 'idle', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
   const [dismissedPreloadOverlay, setDismissedPreloadOverlay] = useState(false);
 
-  // Reset per-video state when media changes
+  // Reset per-video state when media changes — and immediately jump to live room time for late-joiners!
   useEffect(() => {
     setStreamMode('default');
     setSelectedAudioIndex(null);
-    setStreamStartOffset(0);
     setScrubSec(null);
-    setIsSeekingStream(false);
     setProbedMeta(null);
-    setCurrentTime(0);
     setDuration(media?.durationSec ?? 0);
     setAutoplayBlocked(false);
     setDismissedPreloadOverlay(false);
     setBufferedPct(0);
     lastReportedPctRef.current = -1;
+    lastProgressRef.current = { time: 0, atMs: Date.now() };
+    lastPlaybackUpdatedAtRef.current = playback.updatedAtMs;
+
+    const willUseServerSeek =
+      Boolean(media) &&
+      (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
+      (media!.streamUrl.includes('mode=remux') || media!.streamUrl.includes('mode=transcode'));
+
+    const expectedAtJoin = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
+    if (willUseServerSeek && Number.isFinite(expectedAtJoin) && expectedAtJoin > 3) {
+      const lead = playback.status === 'playing' ? measuredLeadSecRef.current : 0;
+      const startSec = Math.max(0, Math.floor(expectedAtJoin + lead));
+      setStreamStartOffset(startSec);
+      setCurrentTime(startSec);
+      setIsSeekingStream(true);
+      streamRequestedAtRef.current = Date.now();
+      lastAutoStreamSeekAtRef.current = Date.now();
+    } else {
+      setStreamStartOffset(0);
+      setCurrentTime(Math.max(0, expectedAtJoin || 0));
+      setIsSeekingStream(false);
+      streamRequestedAtRef.current = Date.now();
+    }
+
     if (media && media.subtitles.length > 0) {
       setActiveSubId(media.subtitles[0].id);
     } else {
@@ -523,43 +554,59 @@ export function SyncedPlayer({
     return false;
   };
 
+  const triggerServerStreamJump = (expectedSec: number, isPlaying: boolean, markAutoCooldown: boolean) => {
+    const lead = isPlaying ? measuredLeadSecRef.current : 0;
+    const rawTarget = Math.max(0, Math.floor(expectedSec + lead));
+    const clamped = totalDuration > 0 ? Math.min(Math.max(0, Math.floor(totalDuration - 2)), rawTarget) : rawTarget;
+    streamRequestedAtRef.current = Date.now();
+    if (markAutoCooldown) {
+      lastAutoStreamSeekAtRef.current = Date.now();
+    }
+    setIsSeekingStream(true);
+    setStreamStartOffset(clamped);
+    setCurrentTime(clamped);
+  };
+
   // Authoritative sync effect whenever server playback state updates or src swaps
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !media) return;
 
-    const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+    const isExplicitRoomUpdate = playback.updatedAtMs !== lastPlaybackUpdatedAtRef.current;
+    lastPlaybackUpdatedAtRef.current = playback.updatedAtMs;
+
+    const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
     isApplyingSyncRef.current = true;
 
     if (Number.isFinite(expected)) {
       if (isServerSeekStream) {
         const realCurrent = streamStartOffset + video.currentTime;
         const drift = Math.abs(realCurrent - expected);
-        if (drift > 0.6) {
-          const localTarget = expected - streamStartOffset;
-          if (video.readyState >= 1 && isLocalTimeBuffered(video, localTarget)) {
+        const localTarget = expected - streamStartOffset;
+
+        if (video.readyState >= 1 && isLocalTimeBuffered(video, localTarget)) {
+          if (drift > 0.75) {
             try {
               video.currentTime = Math.max(0, localTarget);
             } catch {
-              // metadata not loaded yet
+              // ignore
             }
-          } else {
-            const nextStart = Math.max(0, Math.floor(expected));
-            const deltaFromStart = Math.abs(nextStart - streamStartOffset);
-            const shouldRestartStream =
-              video.readyState >= 2 ? deltaFromStart >= 3 : deltaFromStart >= 6;
-            if (shouldRestartStream) {
-              setIsSeekingStream(true);
-              setStreamStartOffset(nextStart);
-              setCurrentTime(nextStart);
-              isApplyingSyncRef.current = false;
-              return;
-            }
+          }
+        } else if (isExplicitRoomUpdate) {
+          // Explicit room Seek/Play/Pause event:
+          // - When pausing: don't kill/restart FFmpeg unless paused point is > 5s away (prevents stop-looping!)
+          // - When playing/seeking: only restart FFmpeg if > 5s away from current stream position
+          const jumpThreshold = playback.status === 'paused' ? 5 : 5;
+          const deltaFromStream = Math.abs(expected - realCurrent);
+          if (deltaFromStream > jumpThreshold) {
+            triggerServerStreamJump(expected, playback.status === 'playing', true);
+            isApplyingSyncRef.current = false;
+            return;
           }
         }
       } else {
         const drift = Math.abs(video.currentTime - expected);
-        if (drift > 0.35) {
+        if (drift > 0.45) {
           try {
             video.currentTime = expected;
           } catch {
@@ -585,57 +632,134 @@ export function SyncedPlayer({
     }, 300);
 
     return () => window.clearTimeout(timer);
-  }, [playback, clockOffsetMs, media?.id, effectiveVideoSrc, isServerSeekStream, streamStartOffset]);
+  }, [playback, media?.id, effectiveVideoSrc, isServerSeekStream]);
 
-  // Periodic drift correction while playing
+  // Zero-loop continuous sync & stall-recovery monitor while playing
   useEffect(() => {
     if (!media || playback.status !== 'playing') {
       setSyncBadge({ label: playback.status === 'paused' ? 'Paused' : 'Ready', ok: true });
       return;
     }
 
+    lastProgressRef.current = {
+      time: videoRef.current?.currentTime ?? 0,
+      atMs: Date.now(),
+    };
+
     const interval = window.setInterval(() => {
       const video = videoRef.current;
-      if (!video || video.readyState < 2) return;
+      if (!video) return;
 
-      const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+      const now = Date.now();
+      const expected = computeExpectedPositionSec(playback, now, clockOffsetRef.current);
+      const baseRate = playback.playbackRate || 1;
+
+      // 1. Recover if OS/network paused the video unexpectedly while room is playing
+      if (video.paused && !autoplayBlocked && video.readyState >= 2) {
+        video.play().catch(() => setAutoplayBlocked(true));
+      }
+
+      // 2. Track forward playback progress for slow-internet stall watchdog
+      if (Math.abs(video.currentTime - lastProgressRef.current.time) > 0.15) {
+        lastProgressRef.current = { time: video.currentTime, atMs: now };
+      }
+
+      const stalledSec = (now - lastProgressRef.current.atMs) / 1000;
+      const sinceLastAutoJumpSec = (now - lastAutoStreamSeekAtRef.current) / 1000;
+
+      // If stream completely froze/stalled for > 9s on slow internet, cleanly reconnect at live time once
+      if (isServerSeekStream && stalledSec > 9 && sinceLastAutoJumpSec >= 10) {
+        lastProgressRef.current = { time: 0, atMs: now };
+        setSyncBadge({ label: 'Reconnecting…', ok: false });
+        triggerServerStreamJump(expected, true, true);
+        return;
+      }
+
+      if (video.readyState < 2) {
+        setSyncBadge({ label: 'Buffering…', ok: true });
+        return;
+      }
+
       const realTime = (isServerSeekStream ? streamStartOffset : 0) + video.currentTime;
-      const correction = calculateDriftCorrection(realTime, expected, playback.playbackRate || 1);
-      const ms = Math.round(Math.abs(correction.driftSec) * 1000);
+      const driftSec = realTime - expected; // negative = behind room, positive = ahead of room
+      const absDrift = Math.abs(driftSec);
+      const ms = Math.round(absDrift * 1000);
 
-      if (correction.action === 'none') {
-        if (video.playbackRate !== (playback.playbackRate || 1)) {
-          video.playbackRate = playback.playbackRate || 1;
+      if (isServerSeekStream) {
+        // Server-side FFmpeg stream: NEVER restart in a loop!
+        // First check if target is already in browser buffer (instant 0ms seek)
+        const localTarget = expected - streamStartOffset;
+        if (absDrift > 1.5 && isLocalTimeBuffered(video, localTarget)) {
+          isApplyingSyncRef.current = true;
+          try {
+            video.currentTime = Math.max(0, localTarget);
+          } catch {
+            // ignore
+          }
+          video.playbackRate = baseRate;
+          setSyncBadge({ label: 'Synced', ok: true });
+          window.setTimeout(() => {
+            isApplyingSyncRef.current = false;
+          }, 250);
+          return;
         }
+
+        if (absDrift < 0.3) {
+          if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
+          setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
+        } else if (absDrift <= 12) {
+          // Smooth speed catch-up up to 12s behind/ahead — zero stalls, zero reloads, zero looping!
+          let factor = 1;
+          if (driftSec < 0) {
+            // Behind real time -> gently speed up
+            factor = absDrift > 4.5 ? 1.25 : absDrift > 1.5 ? 1.15 : 1.06;
+          } else {
+            // Slightly ahead (e.g. from lead compensation) -> gently slow down
+            factor = absDrift > 4.5 ? 0.78 : absDrift > 1.5 ? 0.88 : 0.94;
+          }
+          const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
+          if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
+          setSyncBadge({
+            label: driftSec < 0 ? `Catching up (${absDrift.toFixed(1)}s)` : `Syncing (${absDrift.toFixed(1)}s)`,
+            ok: true,
+          });
+        } else if (sinceLastAutoJumpSec >= 10) {
+          // > 12s away (late join, big jump, or long outage) -> jump cleanly with lead-time compensation & 10s cooldown
+          setSyncBadge({ label: 'Jumping to live…', ok: false });
+          triggerServerStreamJump(expected, true, true);
+        } else {
+          // Inside cooldown window -> keep playing fast until cooldown finishes so it NEVER loops
+          video.playbackRate = Math.min(2, Number((baseRate * 1.25).toFixed(2)));
+          setSyncBadge({ label: `Catching up (${absDrift.toFixed(0)}s)`, ok: true });
+        }
+        return;
+      }
+
+      // Direct HTTP Byte-Range stream (native MP4/WebM): fast native seek
+      const correction = calculateDriftCorrection(realTime, expected, baseRate);
+      if (correction.action === 'none') {
+        if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
         setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
       } else if (correction.action === 'rate') {
         video.playbackRate = correction.suggestedRate;
         setSyncBadge({ label: `Catching up (${ms}ms)`, ok: true });
       } else {
         isApplyingSyncRef.current = true;
-        if (isServerSeekStream) {
-          const localTarget = correction.targetPositionSec - streamStartOffset;
-          if (isLocalTimeBuffered(video, localTarget)) {
-            video.currentTime = Math.max(0, localTarget);
-          } else if (Math.abs(correction.driftSec) > 3.5) {
-            const nextStart = Math.max(0, Math.floor(correction.targetPositionSec));
-            setIsSeekingStream(true);
-            setStreamStartOffset(nextStart);
-            setCurrentTime(nextStart);
-          }
-        } else {
+        try {
           video.currentTime = correction.targetPositionSec;
+        } catch {
+          // ignore
         }
-        video.playbackRate = playback.playbackRate || 1;
-        setSyncBadge({ label: `Re-synced`, ok: false });
+        video.playbackRate = baseRate;
+        setSyncBadge({ label: 'Re-synced', ok: false });
         window.setTimeout(() => {
           isApplyingSyncRef.current = false;
         }, 250);
       }
-    }, 2000);
+    }, 1500);
 
     return () => window.clearInterval(interval);
-  }, [media, playback, clockOffsetMs, isServerSeekStream, streamStartOffset]);
+  }, [media, playback, isServerSeekStream, streamStartOffset, autoplayBlocked, totalDuration]);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -825,7 +949,18 @@ export function SyncedPlayer({
             preload="auto"
             crossOrigin="anonymous"
             playsInline
-            onClick={togglePlay}
+            onClick={() => {
+              // On touch phones, tapping the video toggles controls cleanly without accidentally pausing the whole room
+              if (window.innerWidth < 640) {
+                setShowControls((prev) => {
+                  const next = !prev;
+                  if (next) bumpControls();
+                  return next;
+                });
+                return;
+              }
+              togglePlay();
+            }}
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               setIsSeekingStream(false);
@@ -833,7 +968,7 @@ export function SyncedPlayer({
                 setDuration((prev) => (isServerSeekStream ? Math.max(prev, effectiveOffset + v.duration) : v.duration));
               }
               if (!isServerSeekStream) {
-                const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+                const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
                 if (expected > 0.5 && Number.isFinite(expected)) {
                   try {
                     v.currentTime = expected;
@@ -859,14 +994,50 @@ export function SyncedPlayer({
               onTimeUpdateExternal?.(realTime);
               updateNativeBuffer(e.currentTarget);
             }}
-            onWaiting={() => onBufferingChange(true)}
+            onWaiting={() => {
+              if (waitingTimerRef.current) window.clearTimeout(waitingTimerRef.current);
+              waitingTimerRef.current = window.setTimeout(() => {
+                onBufferingChange(true);
+              }, 800);
+            }}
             onPlaying={() => {
+              if (waitingTimerRef.current) {
+                window.clearTimeout(waitingTimerRef.current);
+                waitingTimerRef.current = null;
+              }
+              if (streamRequestedAtRef.current > 0) {
+                const startupSec = (Date.now() - streamRequestedAtRef.current) / 1000;
+                if (startupSec >= 0.4 && startupSec <= 8) {
+                  const clamped = Math.max(1.2, Math.min(4.5, startupSec + 0.5));
+                  measuredLeadSecRef.current = Number((measuredLeadSecRef.current * 0.6 + clamped * 0.4).toFixed(2));
+                }
+                streamRequestedAtRef.current = 0;
+              }
+              lastProgressRef.current = { time: videoRef.current?.currentTime ?? 0, atMs: Date.now() };
               setIsSeekingStream(false);
               onBufferingChange(false, undefined, true);
             }}
             onCanPlay={() => {
+              if (waitingTimerRef.current) {
+                window.clearTimeout(waitingTimerRef.current);
+                waitingTimerRef.current = null;
+              }
               setIsSeekingStream(false);
               onBufferingChange(false, undefined, true);
+            }}
+            onError={() => {
+              // Auto-recover if a live FFmpeg stream drops on mobile/slow internet (respecting cooldown)
+              const now = Date.now();
+              if (
+                isServerSeekStream &&
+                playback.status === 'playing' &&
+                now - lastAutoStreamSeekAtRef.current >= 10000
+              ) {
+                const expected = computeExpectedPositionSec(playback, now, clockOffsetRef.current);
+                window.setTimeout(() => {
+                  triggerServerStreamJump(expected, true, true);
+                }, 1500);
+              }
             }}
             onEnded={() => {
               if (canControl && queueCount > 0) {
@@ -897,25 +1068,27 @@ export function SyncedPlayer({
             </div>
           )}
 
-          {/* Top Cinema Glass HUD */}
+          {/* Top Cinema Glass HUD (responsive 2-row stack on phones, single-row on desktop — zero overlap!) */}
           <div
-            className={`absolute top-0 inset-x-0 px-4 py-3 bg-gradient-to-b from-black/85 via-black/45 to-transparent flex items-center justify-between gap-3 transition-opacity duration-200 ${
+            className={`absolute top-0 inset-x-0 px-2.5 sm:px-4 py-2 sm:py-3 bg-gradient-to-b from-black/90 via-black/60 to-transparent flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 transition-opacity duration-200 ${
               showControls || playback.status === 'paused' ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
                 {currentSeBadge && (
                   <button
                     type="button"
                     onClick={() => setEpDrawerOpen((v) => !v)}
                     title="Switch Season or Episode"
-                    className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-white text-[#09090b] shrink-0 cursor-pointer hover:opacity-90"
+                    className="text-[10px] font-mono font-bold px-1.5 sm:px-2 py-0.5 rounded-md bg-white text-[#09090b] shrink-0 cursor-pointer hover:opacity-90"
                   >
                     {currentSeBadge}
                   </button>
                 )}
-                <h2 className="text-sm font-bold text-white truncate max-w-md drop-shadow">{media.title}</h2>
+                <h2 className="text-xs sm:text-sm font-bold text-white truncate min-w-0 flex-1 drop-shadow">
+                  {currentEpMeta?.cleanShowName || media.title}
+                </h2>
                 <span
                   className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border shrink-0 backdrop-blur ${
                     syncBadge.ok
@@ -927,33 +1100,33 @@ export function SyncedPlayer({
                 </span>
 
                 {preloadState.status === 'ready' && (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 flex items-center gap-1 shrink-0">
+                  <span className="hidden sm:inline-flex text-[10px] px-2 py-0.5 rounded-full font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 items-center gap-1 shrink-0">
                     <Zap className="w-3 h-3" />
-                    100% Preloaded · Zero-Lag
+                    100% Preloaded
                   </span>
                 )}
 
                 {preloadState.status === 'loading' && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-violet-500/25 text-violet-200 border border-violet-400/40 flex items-center gap-1 shrink-0">
                     <Loader2 className="w-3 h-3 animate-spin" />
-                    Preloading {preloadState.pct}%
+                    {preloadState.pct}%
                   </span>
                 )}
 
                 {members.length > 1 && (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-black/50 text-slate-200 border border-white/15 flex items-center gap-1 shrink-0">
+                  <span className="hidden sm:inline-flex text-[10px] px-2 py-0.5 rounded-full font-medium bg-black/50 text-slate-200 border border-white/15 items-center gap-1 shrink-0">
                     <Users className="w-3 h-3 text-emerald-400" />
                     Ready {readyMembersCount}/{members.length}
                   </span>
                 )}
               </div>
-              {media.subtitle && <p className="text-[11px] text-slate-300/75 truncate">{media.subtitle}</p>}
+              {media.subtitle && <p className="hidden sm:block text-[11px] text-slate-300/75 truncate">{media.subtitle}</p>}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto max-w-full shrink-0 pb-0.5 sm:pb-0">
               {/* Instant SUB / DUB Toggle when Dual-Audio is available */}
               {subAudioTrack && dubAudioTrack && (
-                <div className="flex items-center bg-black/70 border border-white/15 rounded-lg p-0.5 backdrop-blur">
+                <div className="flex items-center bg-black/75 border border-white/15 rounded-lg p-0.5 backdrop-blur shrink-0">
                   <button
                     type="button"
                     onClick={() => handleSelectAudioTrack(subAudioTrack.index, 'sub')}
@@ -981,11 +1154,27 @@ export function SyncedPlayer({
                 </div>
               )}
 
+              {canControl && (onBrowseEpisode || siblingEpisodes.length > 1) && (
+                <button
+                  type="button"
+                  onClick={() => setEpDrawerOpen((v) => !v)}
+                  className={`px-2 sm:px-2.5 py-1 rounded-lg border text-[11px] sm:text-xs font-medium flex items-center gap-1 backdrop-blur cursor-pointer transition shrink-0 ${
+                    epDrawerOpen
+                      ? 'wl-btn-accent border-transparent'
+                      : 'bg-white/12 hover:bg-white/20 border-white/10 text-white'
+                  }`}
+                  title="Pick or Switch Season & Episode"
+                >
+                  <ListVideo className="w-3.5 h-3.5" />
+                  <span>Eps</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setZeroLagEnabled((v) => !v)}
                 title="Optional 100% RAM Cache: downloads full episode into memory for zero-lag seeking (Fast Stream is on by default)"
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border backdrop-blur transition cursor-pointer ${
+                className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border backdrop-blur transition cursor-pointer shrink-0 ${
                   zeroLagEnabled
                     ? 'wl-pill-active'
                     : 'bg-black/55 border-white/15 text-zinc-400 hover:text-white'
@@ -1000,37 +1189,21 @@ export function SyncedPlayer({
                   value={streamMode}
                   onChange={(e) => handleChangeStreamMode(e.target.value as 'default' | 'remux' | 'transcode')}
                   title="Stream compatibility mode"
-                  className="bg-black/65 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur"
+                  className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-28 sm:max-w-none"
                 >
-                  <option value="default">Auto Stream</option>
-                  <option value="remux">Fast Remux (MKV→MP4)</option>
-                  <option value="transcode">720p Bandwidth Saver</option>
+                  <option value="default">Auto</option>
+                  <option value="remux">Fast Remux</option>
+                  <option value="transcode">720p Saver</option>
                 </select>
-              )}
-
-              {canControl && (onBrowseEpisode || siblingEpisodes.length > 1) && (
-                <button
-                  type="button"
-                  onClick={() => setEpDrawerOpen((v) => !v)}
-                  className={`px-2.5 py-1 rounded-lg border text-xs font-medium flex items-center gap-1.5 backdrop-blur cursor-pointer transition ${
-                    epDrawerOpen
-                      ? 'wl-btn-accent border-transparent'
-                      : 'bg-white/12 hover:bg-white/20 border-white/10 text-white'
-                  }`}
-                  title="Pick or Switch Season & Episode"
-                >
-                  <ListVideo className="w-3.5 h-3.5" />
-                  <span>Episodes</span>
-                </button>
               )}
 
               <button
                 type="button"
                 onClick={onOpenMediaPicker}
-                className="px-2.5 py-1 rounded-lg bg-white/12 hover:bg-white/20 border border-white/10 text-xs font-medium text-white flex items-center gap-1.5 backdrop-blur cursor-pointer"
+                className="px-2 sm:px-2.5 py-1 rounded-lg bg-white/12 hover:bg-white/20 border border-white/10 text-[11px] sm:text-xs font-medium text-white flex items-center gap-1 backdrop-blur cursor-pointer shrink-0"
               >
                 <Film className="w-3.5 h-3.5" />
-                Change
+                <span>Change</span>
               </button>
             </div>
           </div>
@@ -1308,13 +1481,13 @@ export function SyncedPlayer({
 
           {/* Bottom Cinema Controls */}
           <div
-            className={`absolute bottom-0 inset-x-0 px-4 pb-3.5 pt-12 bg-gradient-to-t from-black/95 via-black/65 to-transparent transition-opacity duration-200 ${
+            className={`absolute bottom-0 inset-x-0 px-2.5 sm:px-4 pb-2.5 sm:pb-3.5 pt-8 sm:pt-12 bg-gradient-to-t from-black/95 via-black/70 to-transparent transition-opacity duration-200 ${
               showControls || playback.status === 'paused' ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           >
             {/* Dual-Layer Buffered + Played Progress Bar */}
-            <div className="flex items-center gap-3 mb-2.5">
-              <span className="text-[11px] font-mono text-slate-200 w-12 text-right">
+            <div className="flex items-center gap-2 sm:gap-3 mb-2">
+              <span className="text-[11px] font-mono text-slate-200 w-10 sm:w-12 text-right shrink-0">
                 {formatTimeSec(displayTime)}
               </span>
               <div className="relative flex-1 h-4 flex items-center">
@@ -1413,7 +1586,7 @@ export function SyncedPlayer({
                   </button>
                 )}
 
-                <div className="flex items-center gap-1.5 ml-1">
+                <div className="hidden sm:flex items-center gap-1.5 ml-1">
                   <button
                     type="button"
                     onClick={() => setMuted((m) => !m)}
@@ -1457,10 +1630,10 @@ export function SyncedPlayer({
               </div>
 
               {/* Right Controls: Audio (Sub/Dub), Subtitles, Speed, Re-sync, Fullscreen */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap justify-end">
                 {audioTracks.length > 1 && (
                   <div className="flex items-center bg-white/10 backdrop-blur rounded-lg overflow-hidden border border-white/10">
-                    <Languages className="w-3.5 h-3.5 text-zinc-300 ml-2" />
+                    <Languages className="w-3.5 h-3.5 text-zinc-300 ml-1.5 shrink-0" />
                     <select
                       value={effectiveAudioIndex ?? ''}
                       onChange={(e) => {
@@ -1469,7 +1642,7 @@ export function SyncedPlayer({
                         handleSelectAudioTrack(idx, track?.kind);
                       }}
                       title="Select Audio Track (Sub / Dub)"
-                      className="bg-transparent text-[11px] text-zinc-100 px-1.5 py-1 outline-none cursor-pointer max-w-32"
+                      className="bg-transparent text-[11px] text-zinc-100 px-1.5 py-1 outline-none cursor-pointer max-w-[105px] sm:max-w-36"
                     >
                       {audioTracks.map((a) => (
                         <option key={a.index} value={a.index} className="bg-[#111113]">
@@ -1492,11 +1665,11 @@ export function SyncedPlayer({
                   }}
                 />
                 <div className="flex items-center bg-white/10 backdrop-blur rounded-lg overflow-hidden border border-white/10">
-                  <Captions className="w-3.5 h-3.5 text-slate-300 ml-2" />
+                  <Captions className="w-3.5 h-3.5 text-slate-300 ml-1.5 shrink-0" />
                   <select
                     value={activeSubId}
                     onChange={(e) => setActiveSubId(e.target.value)}
-                    className="bg-transparent text-[11px] text-slate-200 px-1.5 py-1 outline-none cursor-pointer max-w-28"
+                    className="bg-transparent text-[11px] text-slate-200 px-1.5 py-1 outline-none cursor-pointer max-w-[88px] sm:max-w-28"
                   >
                     <option value="off" className="bg-[#111524]">Subs: Off</option>
                     {media.subtitles.map((s) => (
@@ -1525,7 +1698,7 @@ export function SyncedPlayer({
                         playbackRate: Number(e.target.value),
                       })
                     }
-                    className="bg-white/10 backdrop-blur border border-white/10 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer"
+                    className="bg-white/10 backdrop-blur border border-white/10 text-[11px] text-slate-200 rounded-lg px-1.5 sm:px-2 py-1 outline-none cursor-pointer"
                   >
                     {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
                       <option key={r} value={r} className="bg-[#111524]">
@@ -1538,12 +1711,9 @@ export function SyncedPlayer({
                 <button
                   type="button"
                   onClick={() => {
-                    const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetMs);
+                    const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
                     if (isServerSeekStream) {
-                      const nextStart = Math.max(0, Math.floor(expected));
-                      setIsSeekingStream(true);
-                      setStreamStartOffset(nextStart);
-                      setCurrentTime(nextStart);
+                      triggerServerStreamJump(expected, playback.status === 'playing', true);
                     } else if (videoRef.current) {
                       videoRef.current.currentTime = expected;
                     }
