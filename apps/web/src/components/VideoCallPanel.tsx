@@ -70,36 +70,47 @@ function PeerTile({
     };
   }, [stream]);
 
+  const hasVideoTrack = Boolean(
+    stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
+  );
+  const [hasDecodedFrame, setHasDecodedFrame] = useState(false);
+
   const hasLiveVideo = Boolean(
-    stream &&
-      stream
-        .getVideoTracks()
-        .some((t) => t.readyState === 'live' && t.enabled && (isSelf || !t.muted))
+    hasVideoTrack &&
+      (isSelf ||
+        member.videoEnabled ||
+        hasDecodedFrame ||
+        stream!.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled && !t.muted))
   );
 
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
-    if (hasLiveVideo && stream) {
+    if (hasVideoTrack && stream) {
       if (vid.srcObject !== stream) vid.srcObject = stream;
       vid.play().catch(() => {});
     } else {
       vid.srcObject = null;
+      setHasDecodedFrame(false);
     }
-  }, [stream, hasLiveVideo]);
+  }, [stream, hasVideoTrack]);
 
   useEffect(() => {
     const aud = audioRef.current;
     if (!aud || isSelf) return;
     if (aud.srcObject !== stream) aud.srcObject = stream;
-    aud.volume = deafened ? 0 : peerVolume;
-    aud.muted = deafened;
-    if (stream && !deafened && stream.getAudioTracks().some((t) => t.readyState === 'live')) {
+    // Double-silence remote audio when either we are deafened OR the remote peer muted their mic!
+    const shouldSilence = deafened || member.audioMuted;
+    aud.volume = shouldSilence ? 0 : peerVolume;
+    aud.muted = shouldSilence;
+    if (shouldSilence) {
+      aud.pause();
+    } else if (stream && stream.getAudioTracks().some((t) => t.readyState === 'live')) {
       aud.play().catch(() => {
         onAudioBlocked?.();
       });
     }
-  }, [stream, isSelf, deafened, peerVolume, audioUnlockSeq, onAudioBlocked]);
+  }, [stream, isSelf, deafened, member.audioMuted, peerVolume, audioUnlockSeq, onAudioBlocked]);
 
   return (
     <div
@@ -109,16 +120,24 @@ function PeerTile({
           : 'border-white/10'
       } ${compact ? 'w-28 h-16 sm:w-44 sm:h-28 shrink-0' : 'aspect-video w-full'}`}
     >
-      {hasLiveVideo ? (
+      {hasVideoTrack && (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          muted={isSelf || deafened}
-          className={`w-full h-full object-cover ${isSelf && !member.screenSharing ? '-scale-x-100' : ''}`}
+          muted
+          onLoadedData={() => setHasDecodedFrame(true)}
+          onPlaying={() => setHasDecodedFrame(true)}
+          onResize={(e) => {
+            if (e.currentTarget.videoWidth > 0) setHasDecodedFrame(true);
+          }}
+          className={`w-full h-full object-cover ${isSelf && !member.screenSharing ? '-scale-x-100' : ''} ${
+            hasLiveVideo ? 'opacity-100' : 'opacity-0'
+          }`}
         />
-      ) : (
-        <div className="w-full h-full flex flex-col items-center justify-center bg-[radial-gradient(circle_at_center,_rgba(124,92,255,0.16),_#10131e_70%)]">
+      )}
+      {!hasLiveVideo && (
+        <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-[radial-gradient(circle_at_center,_rgba(124,92,255,0.16),_#10131e_70%)]">
           <div
             className={`rounded-full flex items-center justify-center font-bold text-white shadow-lg transition-transform ${
               isSpeaking ? 'scale-105 ring-4 ring-emerald-400/40' : ''

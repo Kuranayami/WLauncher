@@ -105,6 +105,8 @@ export function SyncedPlayer({
   const lastReportedPctRef = useRef<number>(-1);
   const clockOffsetRef = useRef<number>(clockOffsetMs);
   clockOffsetRef.current = clockOffsetMs;
+  const playbackStatusRef = useRef(playback.status);
+  playbackStatusRef.current = playback.status;
 
   // Zero-loop real-time sync tracking refs
   const measuredLeadSecRef = useRef<number>(2.5);
@@ -725,19 +727,19 @@ export function SyncedPlayer({
           return;
         }
 
-        if (absDrift < 0.3) {
+        if (absDrift < 0.25) {
           if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
           setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
-        } else if (absDrift <= (isMobileDevice ? 8 : 12)) {
+        } else if (absDrift <= (isMobileDevice ? 3.5 : 6)) {
           // Smooth speed catch-up without restarting FFmpeg!
-          // On Android/mobile, keep playbackRate gentle (0.95x-1.05x) so hardware MediaCodec never loses A/V lip-sync.
+          // With zero-B-frame CFR on mobile, 0.94x-1.08x catches up within seconds with zero lip-sync drift.
           let factor = 1;
           if (isMobileDevice) {
-            factor = driftSec < 0 ? (absDrift > 2 ? 1.05 : 1.03) : absDrift > 2 ? 0.95 : 0.97;
+            factor = driftSec < 0 ? (absDrift > 1.5 ? 1.08 : 1.04) : absDrift > 1.5 ? 0.93 : 0.96;
           } else if (driftSec < 0) {
-            factor = absDrift > 4.5 ? 1.25 : absDrift > 1.5 ? 1.15 : 1.06;
+            factor = absDrift > 2.5 ? 1.2 : absDrift > 1.0 ? 1.12 : 1.06;
           } else {
-            factor = absDrift > 4.5 ? 0.78 : absDrift > 1.5 ? 0.88 : 0.94;
+            factor = absDrift > 2.5 ? 0.82 : absDrift > 1.0 ? 0.9 : 0.94;
           }
           const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
           if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
@@ -746,14 +748,14 @@ export function SyncedPlayer({
             ok: true,
           });
         } else if (sinceLastAutoJumpSec >= 10) {
-          // > 8s (mobile) or > 12s (desktop) away -> jump cleanly with lead-time compensation & 10s cooldown
-          setSyncBadge({ label: 'Jumping to live…', ok: false });
+          // > 3.5s (mobile) or > 6s (desktop) away -> one clean lead-compensated jump straight to live time!
+          setSyncBadge({ label: 'Syncing to live…', ok: false });
           triggerServerStreamJump(expected, true, true);
         } else {
           // Inside cooldown window -> keep gentle rate until cooldown finishes so it NEVER loops or desyncs
-          const fallbackFactor = isMobileDevice ? 1.05 : 1.25;
+          const fallbackFactor = isMobileDevice ? 1.08 : 1.2;
           video.playbackRate = Math.min(2, Number((baseRate * fallbackFactor).toFixed(2)));
-          setSyncBadge({ label: `Catching up (${absDrift.toFixed(0)}s)`, ok: true });
+          setSyncBadge({ label: `Catching up (${absDrift.toFixed(1)}s)`, ok: true });
         }
         return;
       }
@@ -1023,7 +1025,11 @@ export function SyncedPlayer({
                 onBufferingChange(true);
               }, 800);
             }}
-            onPlaying={() => {
+            onPlaying={(e) => {
+              if (playbackStatusRef.current !== 'playing') {
+                e.currentTarget.pause();
+                return;
+              }
               if (waitingTimerRef.current) {
                 window.clearTimeout(waitingTimerRef.current);
                 waitingTimerRef.current = null;

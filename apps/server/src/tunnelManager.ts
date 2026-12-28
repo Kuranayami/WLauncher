@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,8 +40,9 @@ function getLanIpv4Addresses(): string[] {
 export class TunnelManager {
   private proc: ChildProcess | null = null;
   private publicUrl: string | null = null;
-  private provider: 'cloudflared' | 'custom' | 'none' = 'none';
+  private provider: 'cloudflared' | 'localhost-run' | 'custom' | 'none' = 'none';
   private lastError: string | undefined;
+  private dnsWarning: string | undefined;
   private readonly port: number;
   private cloudflaredPath: string | null;
 
@@ -80,8 +82,19 @@ export class TunnelManager {
       running: Boolean(this.proc) || this.provider === 'custom',
       cloudflaredInstalled: this.isCloudflaredAvailable(),
       error: this.lastError,
+      dnsWarning: this.dnsWarning,
       qrDataUrl,
     };
+  }
+
+  private async verifyIpv4Dns(urlStr: string): Promise<boolean> {
+    try {
+      const host = new URL(urlStr).hostname;
+      await dns.promises.lookup(host, { family: 4 });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async startCloudflared(): Promise<TunnelStatus> {
@@ -115,6 +128,15 @@ export class TunnelManager {
         settled = true;
         clearTimeout(timeout);
         if (registeredTimer) clearTimeout(registeredTimer);
+        if (this.publicUrl) {
+          const okV4 = await this.verifyIpv4Dns(this.publicUrl);
+          if (!okV4) {
+            this.dnsWarning =
+              'Your ISP router DNS did not return an IPv4 address for this trycloudflare.com link yet. If friends get stuck on "Connecting...", have them set Private DNS to 1.1.1.1 (one.one.one.one) OR switch to Backup Tunnel (lhr.life) below.';
+          } else {
+            this.dnsWarning = undefined;
+          }
+        }
         resolve(await this.getStatus());
       };
 
@@ -168,6 +190,89 @@ export class TunnelManager {
     });
   }
 
+  async startLocalhostRun(): Promise<TunnelStatus> {
+    this.lastError = undefined;
+    this.dnsWarning = undefined;
+    if (this.proc && this.publicUrl && this.provider === 'localhost-run') {
+      return this.getStatus();
+    }
+
+    this.stop();
+
+    return new Promise((resolve) => {
+      const nullHostFile = process.platform === 'win32' ? 'NUL' : '/dev/null';
+      const child = spawn(
+        'ssh',
+        [
+          '-T',
+          '-o',
+          'StrictHostKeyChecking=no',
+          '-o',
+          `UserKnownHostsFile=${nullHostFile}`,
+          '-o',
+          'ConnectTimeout=10',
+          '-o',
+          'ServerAliveInterval=30',
+          '-R',
+          `80:127.0.0.1:${this.port}`,
+          'nokey@localhost.run',
+        ],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      this.proc = child;
+      this.provider = 'localhost-run';
+
+      let settled = false;
+      const finish = async () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve(await this.getStatus());
+      };
+
+      const timeout = setTimeout(() => {
+        if (!this.publicUrl) {
+          this.lastError = 'Timed out connecting to localhost.run SSH tunnel.';
+        }
+        void finish();
+      }, 20000);
+
+      const handleChunk = (chunk: Buffer) => {
+        const text = chunk.toString('utf-8');
+        const match = text.match(/https:\/\/[a-zA-Z0-9.-]+\.lhr\.life/);
+        if (match && !this.publicUrl) {
+          this.publicUrl = match[0];
+          this.lastError = undefined;
+          this.dnsWarning = undefined;
+          void finish();
+        }
+      };
+
+      child.stdout?.on('data', handleChunk);
+      child.stderr?.on('data', handleChunk);
+
+      child.on('exit', (code) => {
+        if (this.proc === child) {
+          this.proc = null;
+          if (!this.publicUrl) {
+            this.lastError = `Backup tunnel (ssh) exited with code ${code ?? 'unknown'}.`;
+          }
+          this.publicUrl = null;
+          this.provider = 'none';
+        }
+        void finish();
+      });
+
+      child.on('error', (err) => {
+        this.lastError = `SSH backup tunnel unavailable: ${err.message}`;
+        this.proc = null;
+        this.publicUrl = null;
+        this.provider = 'none';
+        void finish();
+      });
+    });
+  }
+
   async setCustomUrl(url: string | null): Promise<TunnelStatus> {
     this.stop();
     const trimmed = url?.trim() ?? '';
@@ -175,11 +280,13 @@ export class TunnelManager {
       this.publicUrl = null;
       this.provider = 'none';
       this.lastError = undefined;
+      this.dnsWarning = undefined;
       return this.getStatus();
     }
     this.publicUrl = trimmed;
     this.provider = 'custom';
     this.lastError = undefined;
+    this.dnsWarning = undefined;
     return this.getStatus();
   }
 
@@ -194,5 +301,6 @@ export class TunnelManager {
     }
     this.publicUrl = null;
     this.provider = 'none';
+    this.dnsWarning = undefined;
   }
 }

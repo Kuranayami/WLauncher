@@ -13,8 +13,8 @@ export type PeerConnectionStatus = 'connecting' | 'connected' | 'relay' | 'faile
 
 interface PeerEntry {
   pc: RTCPeerConnection;
-  audioTransceiver: RTCRtpTransceiver;
-  videoTransceiver: RTCRtpTransceiver;
+  audioTransceiver: RTCRtpTransceiver | null;
+  videoTransceiver: RTCRtpTransceiver | null;
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
@@ -57,6 +57,7 @@ export function useWebRTC({
   const peersRef = useRef<Map<string, PeerEntry>>(new Map());
   const iceServersRef = useRef<RTCIceServer[]>(DEFAULT_ICE_SERVERS);
   const bufferedOffersRef = useRef<Map<string, RTCSessionDescriptionInit>>(new Map());
+  const earlyIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analysersRef = useRef<
     Map<string, { analyser: AnalyserNode; source: MediaStreamAudioSourceNode; data: Uint8Array }>
@@ -64,6 +65,10 @@ export function useWebRTC({
 
   const inCallRef = useRef(inCall);
   inCallRef.current = inCall;
+  const audioMutedRef = useRef(audioMuted);
+  audioMutedRef.current = audioMuted;
+  const membersRef = useRef(members);
+  membersRef.current = members;
   const selfIdRef = useRef(selfId);
   selfIdRef.current = selfId;
   const roomIdRef = useRef(roomId);
@@ -145,7 +150,8 @@ export function useWebRTC({
     const interval = window.setInterval(() => {
       const next: Record<string, boolean> = {};
       for (const [peerId, entry] of analysersRef.current.entries()) {
-        if (peerId === selfId && audioMuted) {
+        const peerMember = membersRef.current.find((m) => m.id === peerId);
+        if ((peerId === selfId && audioMuted) || peerMember?.audioMuted) {
           next[peerId] = false;
           continue;
         }
@@ -178,6 +184,7 @@ export function useWebRTC({
         peersRef.current.delete(peerId);
       }
       bufferedOffersRef.current.delete(peerId);
+      earlyIceRef.current.delete(peerId);
       detachAudioMonitor(peerId);
       setRemoteStreams((prev) => {
         if (!(peerId in prev)) return prev;
@@ -209,23 +216,30 @@ export function useWebRTC({
 
   const syncLocalTracksToPeer = useCallback(async (entry: PeerEntry) => {
     const stream = localStreamRef.current;
-    const localAudio = stream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
+    const rawAudio = stream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
+    // When muted, detach audio track from RTP sender completely so ZERO mic audio/noise can ever leak!
+    const localAudio = rawAudio && !audioMutedRef.current ? rawAudio : null;
     const localVideo = stream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null;
 
-    if (entry.audioTransceiver.sender.track !== localAudio) {
-      await entry.audioTransceiver.sender.replaceTrack(localAudio).catch(() => {});
-    }
-    const desiredAudioDir: RTCRtpTransceiverDirection = localAudio ? 'sendrecv' : 'recvonly';
-    if (entry.audioTransceiver.direction !== desiredAudioDir) {
-      entry.audioTransceiver.direction = desiredAudioDir;
+    if (entry.audioTransceiver) {
+      if (entry.audioTransceiver.sender.track !== localAudio) {
+        await entry.audioTransceiver.sender.replaceTrack(localAudio).catch(() => {});
+      }
+      // Keep audio transceiver sendrecv whenever we have a mic (even while muted) so unmuting needs zero renegotiation!
+      const desiredAudioDir: RTCRtpTransceiverDirection = rawAudio ? 'sendrecv' : 'recvonly';
+      if (entry.audioTransceiver.direction !== desiredAudioDir) {
+        entry.audioTransceiver.direction = desiredAudioDir;
+      }
     }
 
-    if (entry.videoTransceiver.sender.track !== localVideo) {
-      await entry.videoTransceiver.sender.replaceTrack(localVideo).catch(() => {});
-    }
-    const desiredVideoDir: RTCRtpTransceiverDirection = localVideo ? 'sendrecv' : 'recvonly';
-    if (entry.videoTransceiver.direction !== desiredVideoDir) {
-      entry.videoTransceiver.direction = desiredVideoDir;
+    if (entry.videoTransceiver) {
+      if (entry.videoTransceiver.sender.track !== localVideo) {
+        await entry.videoTransceiver.sender.replaceTrack(localVideo).catch(() => {});
+      }
+      const desiredVideoDir: RTCRtpTransceiverDirection = localVideo ? 'sendrecv' : 'recvonly';
+      if (entry.videoTransceiver.direction !== desiredVideoDir) {
+        entry.videoTransceiver.direction = desiredVideoDir;
+      }
     }
   }, []);
 
@@ -257,7 +271,7 @@ export function useWebRTC({
   }, []);
 
   const getOrCreatePeer = useCallback(
-    (peerId: string, attachLocal = true): PeerEntry => {
+    (peerId: string, isInitiator = true): PeerEntry => {
       const existing = peersRef.current.get(peerId);
       if (existing) return existing;
 
@@ -266,23 +280,31 @@ export function useWebRTC({
         iceCandidatePoolSize: 4,
       });
 
-      // Pre-allocate BOTH audio and video transceivers so turning cam ON/OFF reuses the exact sender cleanly!
-      const stream = localStreamRef.current;
-      const localAudio = attachLocal
-        ? stream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null
-        : null;
-      const localVideo = attachLocal
-        ? stream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null
-        : null;
+      // CRITICAL WebRTC spec rule:
+      // - Initiator creates audio & video transceivers before createOffer().
+      // - Answerer MUST NOT call addTransceiver() before setRemoteDescription(offer),
+      //   otherwise setRemoteDescription creates separate recvonly transceivers and the answerer sends NO mic/cam!
+      let audioTransceiver: RTCRtpTransceiver | null = null;
+      let videoTransceiver: RTCRtpTransceiver | null = null;
 
-      const audioTransceiver = pc.addTransceiver(localAudio ?? 'audio', {
-        direction: localAudio ? 'sendrecv' : 'recvonly',
-        streams: localAudio && stream ? [stream] : [],
-      });
-      const videoTransceiver = pc.addTransceiver(localVideo ?? 'video', {
-        direction: localVideo ? 'sendrecv' : 'recvonly',
-        streams: localVideo && stream ? [stream] : [],
-      });
+      if (isInitiator) {
+        const stream = localStreamRef.current;
+        const rawAudio = stream?.getAudioTracks().find((t) => t.readyState === 'live') ?? null;
+        const localAudio = rawAudio && !audioMutedRef.current ? rawAudio : null;
+        const localVideo = stream?.getVideoTracks().find((t) => t.readyState === 'live') ?? null;
+
+        audioTransceiver = pc.addTransceiver(localAudio ?? 'audio', {
+          direction: rawAudio ? 'sendrecv' : 'recvonly',
+          streams: localAudio && stream ? [stream] : [],
+        });
+        videoTransceiver = pc.addTransceiver(localVideo ?? 'video', {
+          direction: localVideo ? 'sendrecv' : 'recvonly',
+          streams: localVideo && stream ? [stream] : [],
+        });
+      }
+
+      const earlyCandidates = earlyIceRef.current.get(peerId) ?? [];
+      earlyIceRef.current.delete(peerId);
 
       const entry: PeerEntry = {
         pc,
@@ -291,7 +313,7 @@ export function useWebRTC({
         makingOffer: false,
         ignoreOffer: false,
         isSettingRemoteAnswerPending: false,
-        pendingIce: [],
+        pendingIce: [...earlyCandidates],
         restartAttempts: 0,
         disconnectTimer: null,
         remoteTracks: new Map(),
@@ -409,7 +431,7 @@ export function useWebRTC({
       const myId = selfIdRef.current;
       if (!sock || !rId || !myId) return;
 
-      const entry = getOrCreatePeer(fromPeerId, true);
+      const entry = getOrCreatePeer(fromPeerId, false);
       const polite = myId < fromPeerId;
 
       try {
@@ -424,10 +446,16 @@ export function useWebRTC({
         await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
         entry.isSettingRemoteAnswerPending = false;
 
-        // Re-align transceivers with our current local mic/cam after remote offer
+        // Bind to the ASSOCIATED transceivers (mid !== null) created by the remote offer!
         const transceivers = entry.pc.getTransceivers();
-        const aT = transceivers.find((t) => t.receiver.track.kind === 'audio');
-        const vT = transceivers.find((t) => t.receiver.track.kind === 'video');
+        const aT =
+          transceivers.find((t) => t.mid !== null && t.receiver.track.kind === 'audio') ??
+          transceivers.find((t) => t.receiver.track.kind === 'audio') ??
+          null;
+        const vT =
+          transceivers.find((t) => t.mid !== null && t.receiver.track.kind === 'video') ??
+          transceivers.find((t) => t.receiver.track.kind === 'video') ??
+          null;
         if (aT) entry.audioTransceiver = aT;
         if (vT) entry.videoTransceiver = vT;
         await syncLocalTracksToPeer(entry);
@@ -499,10 +527,19 @@ export function useWebRTC({
       fromPeerId: string;
       candidate: RTCIceCandidateInit;
     }) => {
-      if (!inCallRef.current) return;
       const entry = peersRef.current.get(fromPeerId);
-      if (!entry || !entry.pc.remoteDescription) {
-        if (entry) entry.pendingIce.push(candidate);
+      if (!inCallRef.current || !entry) {
+        const list = earlyIceRef.current.get(fromPeerId) ?? [];
+        if (list.length < 64) {
+          list.push(candidate);
+          earlyIceRef.current.set(fromPeerId, list);
+        }
+        return;
+      }
+      if (!entry.pc.remoteDescription) {
+        if (entry.pendingIce.length < 64) {
+          entry.pendingIce.push(candidate);
+        }
         return;
       }
       await entry.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
@@ -671,6 +708,7 @@ export function useWebRTC({
       }
 
       localStreamRef.current = stream;
+      audioMutedRef.current = !hasAudio;
       setLocalStream(stream);
       setInCall(true);
       setAudioMuted(!hasAudio);
@@ -699,10 +737,8 @@ export function useWebRTC({
     }
     if (selfId) {
       for (const peer of activePeers) {
-        if (selfId < peer.id) {
-          const entry = getOrCreatePeer(peer.id, true);
-          void negotiatePeer(peer.id, entry, true);
-        }
+        const entry = getOrCreatePeer(peer.id, true);
+        void negotiatePeer(peer.id, entry, true);
       }
     }
   }, [members, selfId, closePeer, getOrCreatePeer, negotiatePeer]);
@@ -713,9 +749,16 @@ export function useWebRTC({
     const tracks = stream.getAudioTracks();
     if (tracks.length === 0) return;
     const nextMuted = !audioMuted;
+    audioMutedRef.current = nextMuted;
     tracks.forEach((t) => {
       t.enabled = !nextMuted;
     });
+    const activeTrack = !nextMuted ? tracks.find((t) => t.readyState === 'live') ?? null : null;
+    for (const entry of peersRef.current.values()) {
+      if (entry.pc.signalingState !== 'closed' && entry.audioTransceiver) {
+        void entry.audioTransceiver.sender.replaceTrack(activeTrack).catch(() => {});
+      }
+    }
     setAudioMuted(nextMuted);
     onCallStateChange({
       inCall: true,

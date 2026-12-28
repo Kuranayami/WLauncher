@@ -222,10 +222,11 @@ export interface TunnelStatus {
   localUrl: string;
   lanUrls: string[];
   publicUrl: string | null;
-  provider: 'cloudflared' | 'custom' | 'none';
+  provider: 'cloudflared' | 'localhost-run' | 'custom' | 'none';
   running: boolean;
   cloudflaredInstalled: boolean;
   error?: string;
+  dnsWarning?: string;
   qrDataUrl?: string;
 }
 

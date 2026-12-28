@@ -123,6 +123,17 @@ export function ShareModal({
     }
   };
 
+  const handleStartBackupTunnel = async () => {
+    setLoadingTunnel(true);
+    try {
+      const res = await fetch(`${base}/api/tunnel/start-backup`, { method: 'POST' });
+      const data: TunnelStatus = await res.json();
+      setStatus(data);
+    } finally {
+      setLoadingTunnel(false);
+    }
+  };
+
   const handleStopTunnel = async () => {
     setLoadingTunnel(true);
     try {
@@ -183,25 +194,49 @@ export function ShareModal({
                 <span className="text-xs font-semibold text-white">Public HTTPS Invite Link (Internet)</span>
               </div>
               {isLocalHost && (
-                status?.publicUrl && status.provider === 'cloudflared' ? (
-                  <button
-                    type="button"
-                    disabled={loadingTunnel}
-                    onClick={() => void handleStopTunnel()}
-                    className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
-                  >
-                    <StopCircle className="w-3.5 h-3.5" />
-                    Stop Tunnel
-                  </button>
+                status?.publicUrl && (status.provider === 'cloudflared' || status.provider === 'localhost-run') ? (
+                  <div className="flex items-center gap-1.5">
+                    {status.provider === 'cloudflared' && (
+                      <button
+                        type="button"
+                        disabled={loadingTunnel}
+                        onClick={() => void handleStartBackupTunnel()}
+                        className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
+                        title="Switch to wildcard-DNS backup tunnel if ISP DNS blocks trycloudflare.com"
+                      >
+                        Switch to lhr.life
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={loadingTunnel}
+                      onClick={() => void handleStopTunnel()}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    >
+                      <StopCircle className="w-3.5 h-3.5" />
+                      Stop Tunnel
+                    </button>
+                  </div>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={loadingTunnel}
-                    onClick={() => void handleStartTunnel()}
-                    className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
-                  >
-                    {loadingTunnel ? 'Starting Tunnel...' : 'Start Cloudflare Link'}
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={loadingTunnel}
+                      onClick={() => void handleStartTunnel()}
+                      className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                    >
+                      {loadingTunnel ? 'Starting Tunnel...' : 'Start Cloudflare Link'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loadingTunnel}
+                      onClick={() => void handleStartBackupTunnel()}
+                      className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50"
+                      title="Use localhost.run (*.lhr.life) if your ISP DNS has trouble resolving trycloudflare.com"
+                    >
+                      Backup (lhr.life)
+                    </button>
+                  </div>
                 )
               )}
             </div>
@@ -222,6 +257,12 @@ export function ShareModal({
               <p className="text-[11px] text-slate-400 leading-relaxed">
                 Starts a free Cloudflare Quick Tunnel (<code className="text-cyan-300">https://*.trycloudflare.com</code>) pointing to your localhost server so camera & mic work in every friend&apos;s browser.
               </p>
+            )}
+
+            {status?.dnsWarning && (
+              <div className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5 leading-relaxed">
+                {status.dnsWarning}
+              </div>
             )}
 
             {status?.error && (

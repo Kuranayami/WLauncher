@@ -512,6 +512,13 @@ async function main() {
     return tunnelManager.startCloudflared();
   });
 
+  app.post('/api/tunnel/start-backup', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the host can start the backup tunnel.' });
+    }
+    return tunnelManager.startLocalhostRun();
+  });
+
   app.post('/api/tunnel/stop', async (req, reply) => {
     if (!isLocalHostRequest(req.ip, req.headers)) {
       return reply.code(403).send({ error: 'Only the host can stop the public tunnel.' });
