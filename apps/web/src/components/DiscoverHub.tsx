@@ -288,7 +288,7 @@ export function DiscoverHub({
           <div className="absolute inset-0 bg-gradient-to-r from-[#080a10]/90 via-[#080a10]/35 to-transparent" />
           <div className="relative p-6 lg:p-7 max-w-2xl space-y-3">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-gradient-to-r from-violet-600 to-cyan-500 text-white shadow">
+              <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full wl-btn-accent shadow">
                 Trending #1
               </span>
               {hero.score && (
@@ -615,7 +615,7 @@ export function DiscoverHub({
                     setSelected(null);
                     onOpenTorrentsWithTitle(t);
                   }}
-                  className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Magnet className="w-3.5 h-3.5" />
                   Stream via Torrent Browser

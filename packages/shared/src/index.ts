@@ -80,7 +80,7 @@ export interface TorrentProvider {
   description?: string;
 }
 
-export type TorrentAudioTag = 'dual' | 'dub' | 'sub' | 'other';
+export type TorrentAudioTag = 'dual' | 'dub' | 'tagalog' | 'sub' | 'other';
 
 export interface ParsedEpisodeMeta {
   season?: number;
@@ -127,7 +127,7 @@ export interface AudioTrack {
   index: number;
   label: string;
   language?: string;
-  kind: 'sub' | 'dub' | 'other';
+  kind: 'sub' | 'dub' | 'tagalog' | 'other';
   isDefault?: boolean;
 }
 

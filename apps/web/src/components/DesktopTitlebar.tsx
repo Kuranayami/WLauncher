@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Copy, Link2, Minus, Palette, Sparkles, Square, Tv, X } from 'lucide-react';
+import { memo, useState } from 'react';
+import { Copy, Minus, Palette, Square, Tv, X } from 'lucide-react';
 
 interface TauriWindowHandle {
   minimize: () => Promise<void>;
@@ -43,12 +43,10 @@ async function fallbackInvoke<T = unknown>(cmd: string): Promise<T | undefined> 
 }
 
 interface DesktopTitlebarProps {
-  roomName?: string;
   onOpenTheme?: () => void;
-  onOpenShare?: () => void;
 }
 
-export function DesktopTitlebar({ roomName, onOpenTheme, onOpenShare }: DesktopTitlebarProps) {
+export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: DesktopTitlebarProps) {
   const [maximized, setMaximized] = useState(false);
 
   if (!isTauriDesktop()) return null;
@@ -123,46 +121,26 @@ export function DesktopTitlebar({ roomName, onOpenTheme, onOpenShare }: DesktopT
           <span data-tauri-drag-region className="text-[13px] font-bold tracking-tight text-white">
             WLauncher
           </span>
-          <span data-tauri-drag-region className="text-[11px] font-medium text-white/75">
+          <span data-tauri-drag-region className="text-[11px] font-medium text-white/60">
             0.1.0
           </span>
-          {roomName && (
-            <span
-              data-tauri-drag-region
-              className="hidden sm:inline-flex items-center text-[11px] font-medium text-white/90 bg-black/25 border border-white/15 px-2 py-0.5 rounded-full truncate max-w-44"
-            >
-              #{roomName}
-            </span>
-          )}
         </div>
       </div>
 
-      {/* Right Glass Action Pills + Crisp Native-Style Window Controls */}
+      {/* Right Action Pill + Native-Style Window Controls (no duplicate room name or invite button) */}
       <div className="flex items-center gap-1.5 shrink-0">
         {onOpenTheme && (
           <button
             type="button"
             onClick={onOpenTheme}
-            className="h-7 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+            className="h-7 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/10 text-[11px] font-semibold text-white flex items-center gap-1.5 transition active:scale-95 cursor-pointer"
           >
             <Palette className="w-3.5 h-3.5" />
             <span className="hidden md:inline">Themes</span>
           </button>
         )}
 
-        {onOpenShare && (
-          <button
-            type="button"
-            onClick={onOpenShare}
-            className="h-7 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Invite Link</span>
-            <Link2 className="w-3 h-3 md:hidden" />
-          </button>
-        )}
-
-        <div className="w-px h-4 bg-white/20 mx-1" />
+        <div className="w-px h-4 bg-white/15 mx-1" />
 
         <button
           type="button"
@@ -193,4 +171,4 @@ export function DesktopTitlebar({ roomName, onOpenTheme, onOpenShare }: DesktopT
       </div>
     </div>
   );
-}
+});

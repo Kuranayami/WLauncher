@@ -192,7 +192,10 @@ export function classifyAudioStream(
   let kind: AudioTrack['kind'] = 'other';
   let niceLang = langRaw ? langRaw.toUpperCase() : 'Audio';
 
-  if (/(jpn|jap|ja|japanese)/.test(combined)) {
+  if (/(tgl|fil|tagalog|filipino|\btl\b)/.test(combined)) {
+    kind = 'tagalog';
+    niceLang = 'Tagalog (Dub)';
+  } else if (/(jpn|jap|ja|japanese)/.test(combined)) {
     kind = 'sub';
     niceLang = 'Japanese (Sub)';
   } else if (/(eng|en|english|dub)/.test(combined)) {

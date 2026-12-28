@@ -909,10 +909,11 @@ export function SyncedPlayer({
   const audioTracks = probedMeta?.audioTracks?.length ? probedMeta.audioTracks : media?.audioTracks ?? [];
   const subAudioTrack = audioTracks.find((a) => a.kind === 'sub');
   const dubAudioTrack = audioTracks.find((a) => a.kind === 'dub');
+  const tagalogAudioTrack = audioTracks.find((a) => a.kind === 'tagalog');
   const effectiveAudioIndex =
     selectedAudioIndex ?? audioTracks.find((a) => a.isDefault)?.index ?? audioTracks[0]?.index ?? null;
 
-  const handleSelectAudioTrack = (trackIndex: number, kind?: 'sub' | 'dub' | 'other') => {
+  const handleSelectAudioTrack = (trackIndex: number, kind?: 'sub' | 'dub' | 'tagalog' | 'other') => {
     const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
     if (resumeSec > 1) {
       setStreamStartOffset(resumeSec);
@@ -921,7 +922,7 @@ export function SyncedPlayer({
     setSelectedAudioIndex(trackIndex);
     if (kind === 'sub' && media && media.subtitles.length > 0) {
       setActiveSubId(media.subtitles[0].id);
-    } else if (kind === 'dub') {
+    } else if (kind === 'dub' || kind === 'tagalog') {
       setActiveSubId('off');
     }
   };
@@ -1153,33 +1154,51 @@ export function SyncedPlayer({
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto max-w-full shrink-0 pb-0.5 sm:pb-0">
-              {/* Instant SUB / DUB Toggle when Dual-Audio is available */}
-              {subAudioTrack && dubAudioTrack && (
+              {/* Instant SUB / DUB / TAG Toggle when multi-audio is available */}
+              {((subAudioTrack && dubAudioTrack) || tagalogAudioTrack) && (
                 <div className="flex items-center bg-black/75 border border-white/15 rounded-lg p-0.5 backdrop-blur shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleSelectAudioTrack(subAudioTrack.index, 'sub')}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
-                      effectiveAudioIndex === subAudioTrack.index
-                        ? 'wl-btn-accent'
-                        : 'text-zinc-300 hover:text-white'
-                    }`}
-                    title="Japanese Audio + Subtitles"
-                  >
-                    SUB
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSelectAudioTrack(dubAudioTrack.index, 'dub')}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
-                      effectiveAudioIndex === dubAudioTrack.index
-                        ? 'wl-btn-accent'
-                        : 'text-zinc-300 hover:text-white'
-                    }`}
-                    title="English Dubbed Audio"
-                  >
-                    DUB
-                  </button>
+                  {subAudioTrack && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAudioTrack(subAudioTrack.index, 'sub')}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
+                        effectiveAudioIndex === subAudioTrack.index
+                          ? 'wl-btn-accent'
+                          : 'text-zinc-300 hover:text-white'
+                      }`}
+                      title="Japanese Audio + Subtitles"
+                    >
+                      SUB
+                    </button>
+                  )}
+                  {dubAudioTrack && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAudioTrack(dubAudioTrack.index, 'dub')}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
+                        effectiveAudioIndex === dubAudioTrack.index
+                          ? 'wl-btn-accent'
+                          : 'text-zinc-300 hover:text-white'
+                      }`}
+                      title="English Dubbed Audio"
+                    >
+                      DUB
+                    </button>
+                  )}
+                  {tagalogAudioTrack && (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectAudioTrack(tagalogAudioTrack.index, 'tagalog')}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition cursor-pointer ${
+                        effectiveAudioIndex === tagalogAudioTrack.index
+                          ? 'wl-btn-accent'
+                          : 'text-zinc-300 hover:text-white'
+                      }`}
+                      title="Tagalog Dubbed Audio"
+                    >
+                      TAG
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -1241,7 +1260,7 @@ export function SyncedPlayer({
           {epDrawerOpen && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute top-14 right-4 z-20 w-[min(92vw,390px)] max-h-[75%] overflow-y-auto rounded-2xl bg-[#111113]/95 border border-white/15 shadow-2xl backdrop-blur-xl p-4 space-y-3.5"
+              className="wl-animate-modal absolute top-14 right-4 z-20 w-[min(92vw,390px)] max-h-[75%] overflow-y-auto rounded-2xl bg-[#111113]/95 border border-white/15 shadow-2xl backdrop-blur-xl p-4 space-y-3.5"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -1458,8 +1477,8 @@ export function SyncedPlayer({
             <div className="absolute inset-0 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4 z-10">
               <div className="w-full max-w-md rounded-2xl bg-[#111524]/95 border border-violet-500/35 p-5 shadow-2xl space-y-4">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-600/30 to-cyan-500/30 border border-cyan-400/30 flex items-center justify-center shrink-0">
-                    <HardDriveDownload className="w-5 h-5 text-cyan-300 animate-pulse" />
+                  <div className="w-10 h-10 rounded-xl wl-bg-elevated border border-white/15 flex items-center justify-center shrink-0">
+                    <HardDriveDownload className="w-5 h-5 wl-accent-text animate-pulse" />
                   </div>
                   <div className="min-w-0">
                     <h3 className="text-sm font-bold text-white">Preloading Video for Zero-Lag Watch</h3>
@@ -1469,7 +1488,7 @@ export function SyncedPlayer({
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-cyan-300">{preloadState.pct}%</span>
+                    <span className="font-bold wl-accent-text">{preloadState.pct}%</span>
                     <span className="text-[11px] text-slate-400 font-mono">
                       {preloadState.loadedMB} / {preloadState.totalMB || '?'} MB
                       {preloadState.speedMBs > 0 ? ` · ${preloadState.speedMBs} MB/s` : ''}
@@ -1477,8 +1496,8 @@ export function SyncedPlayer({
                   </div>
                   <div className="h-2.5 w-full rounded-full bg-white/10 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-violet-500 via-fuchsia-500 to-cyan-400 transition-all duration-200"
-                      style={{ width: `${Math.max(4, preloadState.pct)}%` }}
+                      className="h-full rounded-full transition-all duration-200"
+                      style={{ width: `${Math.max(4, preloadState.pct)}%`, backgroundColor: 'var(--wl-accent)' }}
                     />
                   </div>
                 </div>
@@ -1510,9 +1529,9 @@ export function SyncedPlayer({
               type="button"
               onClick={togglePlay}
               disabled={!canControl}
-              className="absolute inset-0 m-auto w-fit h-fit px-6 py-3.5 rounded-2xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-70 text-white font-bold text-sm shadow-2xl shadow-violet-600/40 flex items-center gap-2.5 backdrop-blur cursor-pointer transition hover:scale-105"
+              className="wl-animate-modal absolute inset-0 m-auto w-fit h-fit px-6 py-3.5 rounded-2xl wl-btn-accent disabled:opacity-70 font-bold text-sm shadow-2xl flex items-center gap-2.5 backdrop-blur cursor-pointer"
             >
-              <CheckCircle2 className="w-5 h-5 text-emerald-200" />
+              <CheckCircle2 className="w-5 h-5" />
               <span>100% Preloaded — Start Watching Together</span>
             </button>
           )}
@@ -1564,12 +1583,12 @@ export function SyncedPlayer({
                     style={{ width: `${bufferedPct}%` }}
                   />
                 </div>
-                {/* Played progress fill */}
+                {/* Played progress fill (solid theme color) */}
                 <div
                   className="pointer-events-none absolute left-0 h-1.5 rounded-full"
                   style={{
                     width: `${playedPct}%`,
-                    background: 'linear-gradient(90deg, var(--wl-accent), var(--wl-accent-2))',
+                    backgroundColor: 'var(--wl-accent)',
                   }}
                 />
                 <input

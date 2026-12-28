@@ -19,11 +19,11 @@ export function ThemePickerModal({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 wl-animate-fade"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg wl-bg-panel border rounded-3xl shadow-2xl overflow-hidden"
+        className="wl-animate-modal w-full max-w-lg wl-bg-panel border rounded-3xl shadow-2xl overflow-hidden"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -72,7 +72,7 @@ export function ThemePickerModal({
                     <div
                       className="w-full h-2.5 rounded-sm"
                       style={{
-                        background: `linear-gradient(90deg, ${theme.preview.accent1}, ${theme.preview.accent2})`,
+                        backgroundColor: theme.preview.accent1,
                       }}
                     />
                     <div className="flex gap-1">

@@ -164,8 +164,8 @@ export function ShareModal({
       : withRoomQuery(window.location.origin);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-xl bg-[#121521] border border-white/10 rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 wl-animate-fade">
+      <div className="wl-animate-modal w-full max-w-xl wl-bg-panel border rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <Link2 className="w-5 h-5 text-cyan-400" />
@@ -223,7 +223,7 @@ export function ShareModal({
                       type="button"
                       disabled={loadingTunnel}
                       onClick={() => void handleStartTunnel()}
-                      className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+                      className="px-3 py-1.5 rounded-lg wl-btn-accent text-xs font-bold cursor-pointer disabled:opacity-50"
                     >
                       {loadingTunnel ? 'Starting Tunnel...' : 'Start Cloudflare Link'}
                     </button>

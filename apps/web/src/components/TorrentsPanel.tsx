@@ -105,7 +105,7 @@ export function TorrentsPanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProviderFilter, setSelectedProviderFilter] = useState<string>('all');
   const [qualityFilter, setQualityFilter] = useState<string>('All');
-  const [audioFilter, setAudioFilter] = useState<'all' | 'sub' | 'dub' | 'dual'>('all');
+  const [audioFilter, setAudioFilter] = useState<'all' | 'sub' | 'dub' | 'tagalog' | 'dual'>('all');
   const [seasonFilter, setSeasonFilter] = useState<string>('all');
   const [episodeFilter, setEpisodeFilter] = useState<string>('');
   const [activeTorrentSeasonMap, setActiveTorrentSeasonMap] = useState<Record<string, string>>({});
@@ -193,9 +193,15 @@ export function TorrentsPanel({
   useEffect(() => {
     void fetchProviders();
     void fetchTorrents();
+  }, [serverUrl]);
+
+  // Performance: only poll torrent progress when viewing Active Streamer or when a torrent is actively downloading
+  const hasActiveDownloads = torrents.some((t) => t.progress < 1 && !t.paused);
+  useEffect(() => {
+    if (subTab !== 'active' && !hasActiveDownloads) return;
     const interval = window.setInterval(() => void fetchTorrents(), 2500);
     return () => window.clearInterval(interval);
-  }, [serverUrl]);
+  }, [serverUrl, subTab, hasActiveDownloads]);
 
   // Auto-populate and search when user jumps here from Discover / Watchlist / Player
   useEffect(() => {
@@ -269,6 +275,7 @@ export function TorrentsPanel({
       if (qualityFilter !== 'All' && r.quality !== qualityFilter) return false;
       if (audioFilter === 'sub' && !(r.audioTag === 'sub' || r.audioTag === 'dual')) return false;
       if (audioFilter === 'dub' && !(r.audioTag === 'dub' || r.audioTag === 'dual')) return false;
+      if (audioFilter === 'tagalog' && r.audioTag !== 'tagalog') return false;
       if (audioFilter === 'dual' && r.audioTag !== 'dual') return false;
       if (targetSeason !== null) {
         if (r.season !== targetSeason) return false;
@@ -527,25 +534,25 @@ export function TorrentsPanel({
   };
 
   return (
-    <div className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-5">
+    <div className="h-full w-full overflow-y-auto wl-bg-ambient p-4 lg:p-6 space-y-5 wl-animate-page">
       {/* Header + Sub-Tab Navigation */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-white flex items-center gap-2">
-            <Magnet className="w-5 h-5 text-cyan-400" />
-            Torrent Browser & Magnet Streamer
+            <Magnet className="w-5 h-5 wl-accent-text" />
+            Torrent Browser &amp; Magnet Streamer
           </h2>
           <p className="text-xs text-slate-400">
             Browse activated torrent sources, batch-add torrents, and stream sequentially to your room
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5 wl-bg-panel p-1 rounded-xl border self-start">
+        <div className="flex items-center gap-1 wl-bg-panel p-1 rounded-xl border self-start">
           <button
             type="button"
             onClick={() => setSubTab('browser')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-              subTab === 'browser' ? 'wl-btn-accent' : 'text-slate-400 hover:text-white'
+              subTab === 'browser' ? 'wl-btn-accent' : 'text-slate-400 hover:bg-white/5 hover:text-white'
             }`}
           >
             <Search className="w-3.5 h-3.5" />
@@ -555,13 +562,13 @@ export function TorrentsPanel({
             type="button"
             onClick={() => setSubTab('active')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-              subTab === 'active' ? 'wl-btn-accent' : 'text-slate-400 hover:text-white'
+              subTab === 'active' ? 'wl-btn-accent' : 'text-slate-400 hover:bg-white/5 hover:text-white'
             }`}
           >
             <Download className="w-3.5 h-3.5" />
             Active Streamer
             {torrents.length > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full bg-white/20 text-white text-[10px]">
+              <span className="px-1.5 py-0.2 rounded-full bg-black/25 text-current text-[10px]">
                 {torrents.length}
               </span>
             )}
@@ -570,7 +577,7 @@ export function TorrentsPanel({
             type="button"
             onClick={() => setSubTab('sources')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-              subTab === 'sources' ? 'wl-btn-accent' : 'text-slate-400 hover:text-white'
+              subTab === 'sources' ? 'wl-btn-accent' : 'text-slate-400 hover:bg-white/5 hover:text-white'
             }`}
           >
             <Server className="w-3.5 h-3.5" />
@@ -594,9 +601,9 @@ export function TorrentsPanel({
 
       {/* ==================== TAB 1: TORRENT BROWSER ==================== */}
       {subTab === 'browser' && (
-        <div className="space-y-4">
+        <div className="space-y-4 wl-animate-page">
           {/* Search & Filters Bar */}
-          <div className="p-4 rounded-2xl bg-[#121521] border border-white/10 space-y-3">
+          <div className="p-4 rounded-2xl wl-bg-panel border space-y-3 shadow-lg">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -610,8 +617,8 @@ export function TorrentsPanel({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search torrents across activated sources (e.g. Blender, Sci-Fi, Anime Title 1080p)..."
-                  className="w-full bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl pl-9 pr-3 py-2.5 text-xs text-white outline-none"
+                  placeholder="Search torrents across activated sources (e.g. Anime Title 1080p, Tagalog Dub)..."
+                  className="w-full wl-bg-input border focus:border-white/30 rounded-xl pl-9 pr-3 py-2.5 text-xs text-white outline-none transition"
                 />
               </div>
 
@@ -621,13 +628,13 @@ export function TorrentsPanel({
                   setSelectedProviderFilter(e.target.value);
                   void runSearch(searchQuery, e.target.value);
                 }}
-                className="bg-[#0b0d14] border border-white/10 rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none cursor-pointer"
+                className="wl-bg-input border rounded-xl px-3 py-2.5 text-xs text-slate-200 outline-none cursor-pointer"
               >
-                <option value="all">All Active Sources ({activeProviderCount})</option>
+                <option value="all" className="bg-[#111113]">All Active Sources ({activeProviderCount})</option>
                 {providers
                   .filter((p) => p.enabled)
                   .map((p) => (
-                    <option key={p.id} value={p.id}>
+                    <option key={p.id} value={p.id} className="bg-[#111113]">
                       {p.name}
                     </option>
                   ))}
@@ -636,7 +643,7 @@ export function TorrentsPanel({
               <button
                 type="submit"
                 disabled={searching}
-                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                className="px-4 py-2.5 rounded-xl wl-btn-accent text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
               >
                 {searching ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
                 Search
@@ -729,28 +736,28 @@ export function TorrentsPanel({
                 </>
               )}
 
-              {/* Quick clickable episode pills extracted from current results */}
+              {/* Quick clickable episode pills extracted from current results (compact horizontal strip) */}
               {availableEpisodes.length > 0 && (
-                <div className="flex items-center gap-1 flex-wrap ml-auto">
+                <div className="flex items-center gap-1 overflow-x-auto max-w-full pb-0.5 flex-1 min-w-0">
                   <button
                     type="button"
                     onClick={() => setEpisodeFilter('')}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition cursor-pointer ${
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border transition cursor-pointer shrink-0 ${
                       episodeFilter === ''
                         ? 'wl-btn-accent border-transparent'
-                        : 'bg-white/5 border-white/10 text-zinc-300 hover:text-white'
+                        : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10 hover:text-white'
                     }`}
                   >
                     All ({availableEpisodes.length} eps)
                   </button>
-                  {availableEpisodes.slice(0, 24).map((ep) => {
+                  {availableEpisodes.slice(0, 30).map((ep) => {
                     const active = episodeFilter === String(ep);
                     return (
                       <button
                         key={ep}
                         type="button"
                         onClick={() => setEpisodeFilter(active ? '' : String(ep))}
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition cursor-pointer ${
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border transition cursor-pointer shrink-0 ${
                           active
                             ? 'wl-btn-accent border-transparent'
                             : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/15 hover:text-white'
@@ -764,8 +771,8 @@ export function TorrentsPanel({
               )}
             </div>
 
-            {/* Quality + English Sub/Dub Filters + Multi-Select Batch Controls */}
-            <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+            {/* Quality + English Sub / Eng Dub / Tagalog Dub / Dual Filters + Multi-Select Batch Controls */}
+            <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-white/5">
               <div className="flex items-center gap-1.5 flex-wrap">
                 {['All', '4K', '1080p', '720p', 'Batch'].map((q) => (
                   <button
@@ -775,7 +782,7 @@ export function TorrentsPanel({
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
                       qualityFilter === q
                         ? 'wl-pill-active'
-                        : 'wl-bg-input text-zinc-400 hover:text-white'
+                        : 'wl-bg-input text-zinc-400 hover:bg-white/5 hover:text-white'
                     }`}
                   >
                     {q}
@@ -785,19 +792,20 @@ export function TorrentsPanel({
                 <div className="w-px h-4 bg-white/15 mx-0.5" />
 
                 {[
-                  { id: 'all', label: 'All Audio', keyword: '' },
-                  { id: 'sub', label: 'Eng Sub', keyword: 'English Sub' },
-                  { id: 'dub', label: 'Eng Dub', keyword: 'English Dub' },
-                  { id: 'dual', label: 'Dual (Sub+Dub)', keyword: 'Dual Audio' },
+                  { id: 'all', label: 'All Audio' },
+                  { id: 'sub', label: 'Eng Sub' },
+                  { id: 'dub', label: 'Eng Dub' },
+                  { id: 'tagalog', label: 'Tagalog Dub' },
+                  { id: 'dual', label: 'Dual (Sub+Dub)' },
                 ].map((opt) => (
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setAudioFilter(opt.id as 'all' | 'sub' | 'dub' | 'dual')}
+                    onClick={() => setAudioFilter(opt.id as 'all' | 'sub' | 'dub' | 'tagalog' | 'dual')}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer ${
                       audioFilter === opt.id
                         ? 'wl-btn-accent border-transparent'
-                        : 'wl-bg-input text-zinc-300 hover:text-white'
+                        : 'wl-bg-input text-zinc-300 hover:bg-white/5 hover:text-white'
                     }`}
                   >
                     {opt.label}
@@ -809,16 +817,32 @@ export function TorrentsPanel({
                     type="button"
                     onClick={() => {
                       const suffix =
-                        audioFilter === 'dual' ? 'Dual Audio' : audioFilter === 'dub' ? 'Dub' : 'Sub';
-                      const baseQ = searchQuery.replace(/\b(dual audio|english dub|english sub|dub|sub)\b/gi, '').trim();
+                        audioFilter === 'dual'
+                          ? 'Dual Audio'
+                          : audioFilter === 'tagalog'
+                            ? 'Tagalog Dub'
+                            : audioFilter === 'dub'
+                              ? 'Dub'
+                              : 'Sub';
+                      const baseQ = searchQuery
+                        .replace(/\b(dual audio|tagalog dub|filipino dub|tagalog|english dub|english sub|dub|sub)\b/gi, '')
+                        .replace(/\s+/g, ' ')
+                        .trim();
                       const nextQ = `${baseQ} ${suffix}`.trim();
                       setSearchQuery(nextQ);
                       void runSearch(nextQ, selectedProviderFilter);
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-zinc-100 cursor-pointer"
-                    title="Re-run search appending Dub/Sub/Dual Audio keyword"
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-zinc-100 transition cursor-pointer"
+                    title="Re-run search appending Dub/Sub/Tagalog Dub/Dual Audio keyword"
                   >
-                    + Re-search with {audioFilter === 'dual' ? 'Dual Audio' : audioFilter === 'dub' ? 'Dub' : 'Sub'}
+                    + Re-search with{' '}
+                    {audioFilter === 'dual'
+                      ? 'Dual Audio'
+                      : audioFilter === 'tagalog'
+                        ? 'Tagalog Dub'
+                        : audioFilter === 'dub'
+                          ? 'Dub'
+                          : 'Sub'}
                   </button>
                 )}
 
@@ -872,10 +896,10 @@ export function TorrentsPanel({
                       type="button"
                       disabled={batchAdding}
                       onClick={() => void handleBatchAdd(filteredResults.slice(0, 10))}
-                      className="px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-500/40 disabled:opacity-50 text-[11px] font-semibold text-cyan-200 flex items-center gap-1.5 cursor-pointer"
+                      className="px-3 py-1.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 disabled:opacity-50 text-[11px] font-semibold text-slate-100 flex items-center gap-1.5 transition cursor-pointer"
                       title="Activate & add top results into your torrent streamer"
                     >
-                      {batchAdding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                      {batchAdding ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5 wl-accent-text" />}
                       Add All ({Math.min(10, filteredResults.length)})
                     </button>
                   )}
@@ -924,15 +948,15 @@ export function TorrentsPanel({
               </p>
             </div>
           ) : (
-            <div className="rounded-2xl bg-[#121521] border border-white/10 divide-y divide-white/5 overflow-hidden">
+            <div className="rounded-2xl wl-bg-panel border divide-y divide-white/5 overflow-hidden shadow-lg">
               {filteredResults.map((item) => {
                 const checked = Boolean(selectedResultIds[item.id]);
                 const busy = busyResultId === item.id;
                 return (
                   <div
                     key={item.id}
-                    className={`px-4 py-3 flex items-center justify-between gap-3 transition ${
-                      checked ? 'bg-violet-600/10' : 'hover:bg-white/[0.03]'
+                    className={`wl-content-auto px-4 py-3 flex items-center justify-between gap-3 transition-colors duration-150 ${
+                      checked ? 'bg-white/[0.08]' : 'hover:bg-white/[0.035]'
                     }`}
                   >
                     <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -942,11 +966,11 @@ export function TorrentsPanel({
                           onClick={() =>
                             setSelectedResultIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                           }
-                          className="mt-0.5 text-slate-400 hover:text-violet-400 cursor-pointer shrink-0"
+                          className="mt-0.5 text-slate-400 hover:text-white cursor-pointer shrink-0 transition"
                           aria-label="Select torrent"
                         >
                           {checked ? (
-                            <CheckSquare className="w-4 h-4 text-violet-400" />
+                            <CheckSquare className="w-4 h-4 wl-accent-text" />
                           ) : (
                             <Square className="w-4 h-4" />
                           )}
@@ -966,6 +990,11 @@ export function TorrentsPanel({
                               {item.quality}
                             </span>
                           )}
+                          {item.audioTag === 'tagalog' && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/35">
+                              TAGALOG DUB
+                            </span>
+                          )}
                           {item.audioTag === 'dual' && (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
                               DUAL (SUB+DUB)
@@ -983,7 +1012,7 @@ export function TorrentsPanel({
                           )}
                         </div>
                         <div className="flex items-center gap-3 mt-1 text-[11px] text-slate-400 flex-wrap">
-                          <span className="text-violet-300 font-medium">{item.providerName}</span>
+                          <span className="wl-accent-text font-medium">{item.providerName}</span>
                           <span>Size: {formatBytes(item.sizeBytes)}</span>
                           {item.seeders !== undefined && (
                             <span className="text-emerald-400 font-medium">▲ {item.seeders} seeds</span>
@@ -993,7 +1022,7 @@ export function TorrentsPanel({
                               href={item.infoUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-slate-400 hover:text-white inline-flex items-center gap-0.5"
+                              className="text-slate-400 hover:text-white inline-flex items-center gap-0.5 transition"
                             >
                               Info <ExternalLink className="w-2.5 h-2.5" />
                             </a>
@@ -1008,7 +1037,7 @@ export function TorrentsPanel({
                           type="button"
                           disabled={busy}
                           onClick={() => void handleAddSingleFromBrowser(item, true)}
-                          className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg wl-btn-accent disabled:opacity-50 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
                           {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3 fill-current" />}
                           Stream
@@ -1017,7 +1046,7 @@ export function TorrentsPanel({
                           type="button"
                           disabled={busy}
                           onClick={() => void handleAddSingleFromBrowser(item, false)}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-50 text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer"
+                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 disabled:opacity-50 text-[11px] text-slate-200 flex items-center gap-1 transition cursor-pointer"
                           title="Add to Active Streamer list"
                         >
                           <Plus className="w-3.5 h-3.5" />
@@ -1035,9 +1064,9 @@ export function TorrentsPanel({
 
       {/* ==================== TAB 2: ACTIVE STREAMER ==================== */}
       {subTab === 'active' && (
-        <div className="space-y-5">
+        <div className="space-y-5 wl-animate-page">
           {/* Manual Magnet / .torrent Box */}
-          <div className="p-4 rounded-2xl bg-[#121521] border border-white/10 space-y-3">
+          <div className="p-4 rounded-2xl wl-bg-panel border space-y-3">
             {isLocalHost ? (
               <form onSubmit={handleAddMagnet} className="flex flex-col sm:flex-row gap-2">
                 <input
@@ -1045,12 +1074,12 @@ export function TorrentsPanel({
                   value={magnetInput}
                   onChange={(e) => setMagnetInput(e.target.value)}
                   placeholder="Paste magnet:?xt=urn:btih:... or direct .torrent URL"
-                  className="flex-1 bg-[#0b0d14] border border-white/10 focus:border-cyan-500 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none"
+                  className="flex-1 wl-bg-input border focus:border-white/30 rounded-xl px-3.5 py-2.5 text-xs text-white font-mono outline-none transition"
                 />
                 <button
                   type="submit"
                   disabled={adding || !magnetInput.trim()}
-                  className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-45 text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                  className="px-4 py-2.5 rounded-xl wl-btn-accent disabled:opacity-45 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
                 >
                   {adding ? <Loader2 className="w-4 h-4 animate-spin" /> : <Magnet className="w-4 h-4" />}
                   {adding ? 'Connecting...' : 'Add Magnet'}
@@ -1191,8 +1220,8 @@ export function TorrentsPanel({
 
                       <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
                         <div
-                          className="h-full bg-gradient-to-r from-violet-500 to-cyan-400 transition-all duration-500"
-                          style={{ width: `${Math.max(2, pct)}%` }}
+                          className="h-full transition-all duration-500 rounded-full"
+                          style={{ width: `${Math.max(2, pct)}%`, backgroundColor: 'var(--wl-accent)' }}
                         />
                       </div>
 
@@ -1445,7 +1474,7 @@ export function TorrentsPanel({
                 <button
                   type="submit"
                   disabled={syncingBridge || !bridgeKey.trim()}
-                  className="sm:col-span-2 px-3 py-2 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 disabled:opacity-45 text-xs font-semibold text-white cursor-pointer"
+                  className="sm:col-span-2 px-3 py-2 rounded-xl wl-btn-accent disabled:opacity-45 text-xs font-bold cursor-pointer"
                 >
                   {syncingBridge ? 'Syncing...' : 'Sync All'}
                 </button>

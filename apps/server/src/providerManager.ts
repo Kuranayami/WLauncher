@@ -36,6 +36,13 @@ function detectQuality(title: string): TorrentSearchResult['quality'] {
 function detectAudioTag(title: string): TorrentAudioTag {
   const t = title.toLowerCase();
   if (
+    /\b(tagalog|filipino|tag[\s._-]*dub|fil[\s._-]*dub|ph[\s._-]*dub|pinoy[\s._-]*dub|tagalog[\s._-]*dub(?:bed)?|filipino[\s._-]*dub(?:bed)?)\b/i.test(
+      t
+    )
+  ) {
+    return 'tagalog';
+  }
+  if (
     /\b(dual[\s._-]*audio|multi[\s._-]*audio|eng[\s+&._-]*jpn|jpn[\s+&._-]*eng|sub[\s+&._-]*dub|dub[\s+&._-]*sub)\b/i.test(
       t
     )
@@ -181,6 +188,7 @@ function parseRssOrTorznabXml(
 export class ProviderManager {
   private readonly storePath: string;
   private providers: StoredProvider[] = [];
+  private searchCache = new Map<string, { expiresAt: number; response: TorrentSearchResponse }>();
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -210,6 +218,7 @@ export class ProviderManager {
   }
 
   private save(): void {
+    this.searchCache.clear();
     fs.writeFileSync(this.storePath, JSON.stringify(this.providers, null, 2), 'utf-8');
   }
 
@@ -410,6 +419,12 @@ export class ProviderManager {
 
   async searchAll(query: string, providerIdFilter?: string): Promise<TorrentSearchResponse> {
     const cleanQuery = query.trim();
+    const cacheKey = `${cleanQuery.toLowerCase()}|${providerIdFilter || 'all'}`;
+    const cached = this.searchCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.response;
+    }
+
     const active = this.providers.filter(
       (p) => p.enabled && (!providerIdFilter || p.id === providerIdFilter)
     );
@@ -439,11 +454,22 @@ export class ProviderManager {
     // Sort by seeders descending when available
     results.sort((a, b) => (b.seeders ?? -1) - (a.seeders ?? -1));
 
-    return {
+    const response: TorrentSearchResponse = {
       query: cleanQuery,
       results,
       providerErrors,
     };
+
+    // Cache successful searches for 30s (capped at 40 entries) for instant filter/tab switches
+    if (providerErrors.length === 0) {
+      if (this.searchCache.size >= 40) {
+        const oldest = this.searchCache.keys().next().value;
+        if (oldest) this.searchCache.delete(oldest);
+      }
+      this.searchCache.set(cacheKey, { expiresAt: Date.now() + 30000, response });
+    }
+
+    return response;
   }
 
   private async searchSingleProvider(

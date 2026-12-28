@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bookmark,
@@ -25,14 +25,29 @@ import { RoomSidebar } from './components/RoomSidebar';
 import { SyncedPlayer } from './components/SyncedPlayer';
 import { VideoCallPanel } from './components/VideoCallPanel';
 import { ChatPanel } from './components/ChatPanel';
-import { MediaPickerModal } from './components/MediaPickerModal';
-import { ShareModal } from './components/ShareModal';
-import { DiscoverHub } from './components/DiscoverHub';
-import { TorrentsPanel } from './components/TorrentsPanel';
-import { WatchlistPanel } from './components/WatchlistPanel';
-import { ThemePickerModal } from './components/ThemePickerModal';
-import { DesktopTitlebar } from './components/DesktopTitlebar';
-import { ProfileModal } from './components/ProfileModal';
+import { DesktopTitlebar, isTauriDesktop } from './components/DesktopTitlebar';
+
+const MediaPickerModal = lazy(() =>
+  import('./components/MediaPickerModal').then((m) => ({ default: m.MediaPickerModal }))
+);
+const ShareModal = lazy(() =>
+  import('./components/ShareModal').then((m) => ({ default: m.ShareModal }))
+);
+const DiscoverHub = lazy(() =>
+  import('./components/DiscoverHub').then((m) => ({ default: m.DiscoverHub }))
+);
+const TorrentsPanel = lazy(() =>
+  import('./components/TorrentsPanel').then((m) => ({ default: m.TorrentsPanel }))
+);
+const WatchlistPanel = lazy(() =>
+  import('./components/WatchlistPanel').then((m) => ({ default: m.WatchlistPanel }))
+);
+const ThemePickerModal = lazy(() =>
+  import('./components/ThemePickerModal').then((m) => ({ default: m.ThemePickerModal }))
+);
+const ProfileModal = lazy(() =>
+  import('./components/ProfileModal').then((m) => ({ default: m.ProfileModal }))
+);
 
 type NavSection = 'watch' | 'discover' | 'torrents' | 'watchlist';
 
@@ -112,6 +127,15 @@ export default function App() {
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [activeThemeId, setActiveThemeId] = useState<ThemeId>(() => getSavedThemeId());
   const [currentVideoTimeSec, setCurrentVideoTimeSec] = useState(0);
+  const lastWholeSecRef = useRef(-1);
+  const handleTimeUpdateThrottled = useCallback((sec: number) => {
+    const whole = Math.floor(sec);
+    if (whole !== lastWholeSecRef.current) {
+      lastWholeSecRef.current = whole;
+      setCurrentVideoTimeSec(whole);
+    }
+  }, []);
+  const isDesktop = useMemo(() => isTauriDesktop(), []);
   const [seekTrigger, setSeekTrigger] = useState<{ seq: number; sec: number } | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
   const [torrentContextTitle, setTorrentContextTitle] = useState<string | null>(null);
@@ -324,12 +348,16 @@ export default function App() {
             onOpenThemePicker={() => setThemeModalOpen(true)}
           />
         </div>
-        <ThemePickerModal
-          open={themeModalOpen}
-          activeThemeId={activeThemeId}
-          onSelectTheme={handleSelectTheme}
-          onClose={() => setThemeModalOpen(false)}
-        />
+        <Suspense fallback={null}>
+          {themeModalOpen && (
+            <ThemePickerModal
+              open={themeModalOpen}
+              activeThemeId={activeThemeId}
+              onSelectTheme={handleSelectTheme}
+              onClose={() => setThemeModalOpen(false)}
+            />
+          )}
+        </Suspense>
       </div>
     );
   }
@@ -340,11 +368,7 @@ export default function App() {
 
   return (
     <div className="h-[100dvh] w-screen wl-bg-app text-slate-100 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
-      <DesktopTitlebar
-        roomName={room.name}
-        onOpenTheme={() => setThemeModalOpen(true)}
-        onOpenShare={() => setShareModalOpen(true)}
-      />
+      <DesktopTitlebar onOpenTheme={() => setThemeModalOpen(true)} />
       {/* Top Room Header Bar */}
       <header className="min-h-12 py-1.5 px-3 wl-glass border-b flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -529,14 +553,17 @@ export default function App() {
                 <PhoneCall className="w-4 h-4" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setThemeModalOpen(true)}
-              title="Change Theme"
-              className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-white/15 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center transition cursor-pointer"
-            >
-              <Palette className="w-4 h-4 wl-accent-text" />
-            </button>
+            {/* Only show left-rail Theme icon on Web browsers (Windows 11 Desktop already has Themes in DesktopTitlebar) */}
+            {!isDesktop && (
+              <button
+                type="button"
+                onClick={() => setThemeModalOpen(true)}
+                title="Change Theme"
+                className="w-10 h-10 rounded-xl bg-white/[0.06] hover:bg-white/15 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center transition cursor-pointer"
+              >
+                <Palette className="w-4 h-4 wl-accent-text" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setProfileModalOpen(true)}
@@ -585,61 +612,70 @@ export default function App() {
 
         {/* Center Main Stage */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0 bg-black">
-          {activeNav === 'discover' && (
-            <DiscoverHub
-              serverUrl={serverUrl}
-              isLocalHost={isLocalHost}
-              watchlist={watchlist}
-              onRefreshWatchlist={refreshWatchlist}
-              onOpenTorrentsWithTitle={(title) => {
-                setTorrentContextTitle(title);
-                setTorrentContextSeason(null);
-                setTorrentContextEpisode(null);
-                setActiveNav('torrents');
-              }}
-              onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
-            />
-          )}
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-slate-400 gap-2 text-xs">
+                <Loader2 className="w-4 h-4 animate-spin wl-accent-text" />
+                Loading view...
+              </div>
+            }
+          >
+            {activeNav === 'discover' && (
+              <DiscoverHub
+                serverUrl={serverUrl}
+                isLocalHost={isLocalHost}
+                watchlist={watchlist}
+                onRefreshWatchlist={refreshWatchlist}
+                onOpenTorrentsWithTitle={(title) => {
+                  setTorrentContextTitle(title);
+                  setTorrentContextSeason(null);
+                  setTorrentContextEpisode(null);
+                  setActiveNav('torrents');
+                }}
+                onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
+              />
+            )}
 
-          {activeNav === 'torrents' && (
-            <TorrentsPanel
-              serverUrl={serverUrl}
-              isLocalHost={isLocalHost}
-              userName={profile.name || 'Host'}
-              currentMediaId={room.currentMedia?.id ?? null}
-              contextTitle={torrentContextTitle}
-              contextSeason={torrentContextSeason}
-              contextEpisode={torrentContextEpisode}
-              onClearContextTitle={() => {
-                setTorrentContextTitle(null);
-                setTorrentContextSeason(null);
-                setTorrentContextEpisode(null);
-              }}
-              onPlayMediaInRoom={(media) => {
-                setMedia(media);
-                setActiveNav('watch');
-                setStageMode('cinema');
-              }}
-              onAddMediaToQueue={(media) => {
-                addToQueue(media);
-              }}
-            />
-          )}
+            {activeNav === 'torrents' && (
+              <TorrentsPanel
+                serverUrl={serverUrl}
+                isLocalHost={isLocalHost}
+                userName={profile.name || 'Host'}
+                currentMediaId={room.currentMedia?.id ?? null}
+                contextTitle={torrentContextTitle}
+                contextSeason={torrentContextSeason}
+                contextEpisode={torrentContextEpisode}
+                onClearContextTitle={() => {
+                  setTorrentContextTitle(null);
+                  setTorrentContextSeason(null);
+                  setTorrentContextEpisode(null);
+                }}
+                onPlayMediaInRoom={(media) => {
+                  setMedia(media);
+                  setActiveNav('watch');
+                  setStageMode('cinema');
+                }}
+                onAddMediaToQueue={(media) => {
+                  addToQueue(media);
+                }}
+              />
+            )}
 
-          {activeNav === 'watchlist' && (
-            <WatchlistPanel
-              serverUrl={serverUrl}
-              entries={watchlist}
-              onRefresh={refreshWatchlist}
-              onOpenTorrentsWithTitle={(title) => {
-                setTorrentContextTitle(title);
-                setTorrentContextSeason(null);
-                setTorrentContextEpisode(null);
-                setActiveNav('torrents');
-              }}
-              onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
-            />
-          )}
+            {activeNav === 'watchlist' && (
+              <WatchlistPanel
+                serverUrl={serverUrl}
+                entries={watchlist}
+                onRefresh={refreshWatchlist}
+                onOpenTorrentsWithTitle={(title) => {
+                  setTorrentContextTitle(title);
+                  setTorrentContextSeason(null);
+                  setTorrentContextEpisode(null);
+                  setActiveNav('torrents');
+                }}
+                onOpenLocalMediaPicker={() => setMediaPickerOpen(true)}
+              />
+            )}
+          </Suspense>
 
           {/* Keep Watch Room theater + WebRTC call mounted even while browsing Discover/Torrents */}
           <div className={activeNav === 'watch' ? 'flex-1 flex flex-col min-w-0 min-h-0' : 'hidden'}>
@@ -672,7 +708,7 @@ export default function App() {
                     onNextInQueue={playNextInQueue}
                     onAddSubtitle={addSubtitle}
                     onSendReaction={sendReaction}
-                    onTimeUpdateExternal={setCurrentVideoTimeSec}
+                    onTimeUpdateExternal={handleTimeUpdateThrottled}
                     seekTriggerSec={seekTrigger}
                   />
                 </div>
@@ -874,44 +910,54 @@ export default function App() {
         </div>
       )}
 
-      {/* Modals */}
-      <MediaPickerModal
-        open={mediaPickerOpen}
-        serverUrl={serverUrl}
-        isLocalHost={isLocalHost}
-        userName={profile.name || 'Host'}
-        onClose={() => setMediaPickerOpen(false)}
-        onPlayNow={(media) => {
-          setMedia(media);
-          setActiveNav('watch');
-          setStageMode('cinema');
-        }}
-        onAddQueue={addToQueue}
-      />
+      {/* Modals (lazy-loaded on demand for faster app boot & lower memory) */}
+      <Suspense fallback={null}>
+        {mediaPickerOpen && (
+          <MediaPickerModal
+            open={mediaPickerOpen}
+            serverUrl={serverUrl}
+            isLocalHost={isLocalHost}
+            userName={profile.name || 'Host'}
+            onClose={() => setMediaPickerOpen(false)}
+            onPlayNow={(media) => {
+              setMedia(media);
+              setActiveNav('watch');
+              setStageMode('cinema');
+            }}
+            onAddQueue={addToQueue}
+          />
+        )}
 
-      <ShareModal
-        open={shareModalOpen}
-        serverUrl={serverUrl}
-        isLocalHost={isLocalHost}
-        room={room}
-        isRoomHost={isRoomHost}
-        onClose={() => setShareModalOpen(false)}
-        onUpdateSettings={updateRoomSettings}
-      />
+        {shareModalOpen && (
+          <ShareModal
+            open={shareModalOpen}
+            serverUrl={serverUrl}
+            isLocalHost={isLocalHost}
+            room={room}
+            isRoomHost={isRoomHost}
+            onClose={() => setShareModalOpen(false)}
+            onUpdateSettings={updateRoomSettings}
+          />
+        )}
 
-      <ThemePickerModal
-        open={themeModalOpen}
-        activeThemeId={activeThemeId}
-        onSelectTheme={handleSelectTheme}
-        onClose={() => setThemeModalOpen(false)}
-      />
+        {themeModalOpen && (
+          <ThemePickerModal
+            open={themeModalOpen}
+            activeThemeId={activeThemeId}
+            onSelectTheme={handleSelectTheme}
+            onClose={() => setThemeModalOpen(false)}
+          />
+        )}
 
-      <ProfileModal
-        open={profileModalOpen}
-        profile={profile}
-        onSave={handleSaveProfile}
-        onClose={() => setProfileModalOpen(false)}
-      />
+        {profileModalOpen && (
+          <ProfileModal
+            open={profileModalOpen}
+            profile={profile}
+            onSave={handleSaveProfile}
+            onClose={() => setProfileModalOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
