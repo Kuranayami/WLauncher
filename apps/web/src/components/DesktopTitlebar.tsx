@@ -1,5 +1,6 @@
 import { memo, useState } from 'react';
-import { Copy, Minus, Palette, Square, Tv, X } from 'lucide-react';
+import { Check, Copy, Download, Loader2, Minus, Palette, RefreshCw, Square, Tv, X } from 'lucide-react';
+import { useAppUpdater } from '../hooks/useAppUpdater';
 
 interface TauriWindowHandle {
   minimize: () => Promise<void>;
@@ -48,8 +49,17 @@ interface DesktopTitlebarProps {
 
 export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: DesktopTitlebarProps) {
   const [maximized, setMaximized] = useState(false);
+  const { status, updateInfo, error, buildMeta, checkForUpdates, installUpdate } = useAppUpdater();
+  const [justCheckedUpToDate, setJustCheckedUpToDate] = useState(false);
 
   if (!isTauriDesktop()) return null;
+
+  const handleManualCheck = async () => {
+    setJustCheckedUpToDate(false);
+    await checkForUpdates(true);
+    setJustCheckedUpToDate(true);
+    window.setTimeout(() => setJustCheckedUpToDate(false), 3000);
+  };
 
   const handleMouseDownDrag = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -122,13 +132,63 @@ export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: De
             WLauncher
           </span>
           <span data-tauri-drag-region className="text-[11px] font-medium text-white/60">
-            0.1.0
+            {buildMeta.version}
           </span>
         </div>
       </div>
 
       {/* Right Action Pill + Native-Style Window Controls (no duplicate room name or invite button) */}
       <div className="flex items-center gap-1.5 shrink-0">
+        {status === 'available' || status === 'downloading' ? (
+          <button
+            type="button"
+            disabled={status === 'downloading'}
+            onClick={() => void installUpdate()}
+            title={
+              error
+                ? error
+                : updateInfo
+                  ? `Update to ${updateInfo.tagName} (${updateInfo.commit}, ${updateInfo.sizeMB} MB) — installs in-place without uninstalling`
+                  : 'Install latest WLauncher update'
+            }
+            className="h-7 px-2.5 rounded-lg wl-btn-accent text-[11px] font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer disabled:opacity-75"
+          >
+            {status === 'downloading' ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Updating...</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-3.5 h-3.5" />
+                <span>Update Available</span>
+              </>
+            )}
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={status === 'checking'}
+            onClick={() => void handleManualCheck()}
+            title={error ? error : 'Check for WLauncher updates'}
+            className="h-7 px-2 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] font-medium text-white/75 hover:text-white flex items-center gap-1 transition active:scale-95 cursor-pointer disabled:opacity-60"
+          >
+            {status === 'checking' ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : justCheckedUpToDate && status === 'up-to-date' ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-400" />
+                <span className="hidden md:inline text-emerald-300">Up to date</span>
+              </>
+            ) : (
+              <>
+                <RefreshCw className="w-3 h-3" />
+                <span className="hidden lg:inline">Updates</span>
+              </>
+            )}
+          </button>
+        )}
+
         {onOpenTheme && (
           <button
             type="button"

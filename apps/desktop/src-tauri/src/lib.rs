@@ -236,6 +236,84 @@ fn window_start_dragging(window: tauri::WebviewWindow) {
     let _ = window.start_dragging();
 }
 
+#[tauri::command]
+async fn download_and_install_update(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    const ALLOWED_PREFIX: &str = "https://github.com/Kuranayami/WLauncher/releases/download/";
+    if !url.starts_with(ALLOWED_PREFIX) || !url.ends_with(".exe") {
+        return Err("Invalid update URL".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dest = std::env::temp_dir().join("WLauncher-update-setup.exe");
+        let dest_clone = dest.clone();
+        let url_clone = url.clone();
+
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let _ = std::fs::remove_file(&dest_clone);
+            let status = Command::new("curl.exe")
+                .args([
+                    "-fSL",
+                    "--retry",
+                    "2",
+                    "--connect-timeout",
+                    "15",
+                    "-o",
+                    dest_clone.to_string_lossy().as_ref(),
+                    &url_clone,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Failed to start downloader: {}", e))?;
+
+            if !status.success() {
+                return Err("Download failed. Check your internet connection and try again.".to_string());
+            }
+
+            let meta = std::fs::metadata(&dest_clone)
+                .map_err(|_| "Downloaded installer not found.".to_string())?;
+            if meta.len() < 5 * 1024 * 1024 {
+                let _ = std::fs::remove_file(&dest_clone);
+                return Err("Downloaded file was incomplete. Please try again.".to_string());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Update task error: {}", e))??;
+
+        let dest_str = dest.to_string_lossy().to_string();
+        let launch_cmd = format!(
+            "timeout /T 2 /NOBREAK >NUL & start \"\" \"{}\"",
+            dest_str.replace('"', "")
+        );
+        Command::new("cmd")
+            .args(["/C", &launch_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to launch installer: {}", e))?;
+
+        let state = app.state::<ServerProcessState>();
+        stop_server(&state);
+        app.exit(0);
+        Ok("Launching installer...".to_string())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Err("In-app installer is only supported on Windows 11.".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -249,7 +327,8 @@ pub fn run() {
             window_minimize,
             window_toggle_maximize,
             window_close,
-            window_start_dragging
+            window_start_dragging,
+            download_and_install_update
         ])
         .setup(|app| {
             // Explicitly enforce frameless window on Windows 11 (custom SKlauncher-style titlebar)

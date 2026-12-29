@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
+  Download,
   Film,
   Globe,
   ImagePlus,
+  Loader2,
   Lock,
   Palette,
   Plus,
@@ -20,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { RoomSummary, ServerInfo } from '@wlauncher/shared';
 import type { UserProfile } from '../hooks/useRoom';
+import { useAppUpdater } from '../hooks/useAppUpdater';
 import { getRecentHostUrls, isCapacitorNative, parseHostInviteInput } from '../lib/socket';
 import { processAvatarImageFile, UserAvatar } from './UserAvatar';
 
@@ -54,6 +57,13 @@ export function JoinScreen({
   const [avatarUrl, setAvatarUrl] = useState<string | undefined>(initialProfile.avatarUrl);
   const [processingAvatar, setProcessingAvatar] = useState(false);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+  const {
+    status: updateStatus,
+    updateInfo,
+    error: updateError,
+    isDesktop: isDesktopApp,
+    installUpdate,
+  } = useAppUpdater();
   const [selectedRoomId, setSelectedRoomId] = useState(initialRoomId || 'anime-theater');
   const [passcode, setPasscode] = useState('');
   const [joining, setJoining] = useState(false);
@@ -281,6 +291,39 @@ export function JoinScreen({
                 </p>
               )}
             </div>
+
+            {(updateStatus === 'available' || updateStatus === 'downloading') && updateInfo && (
+              <div className="flex items-center justify-between gap-2.5 text-xs mb-5 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/15">
+                <div className="min-w-0">
+                  <p className="text-white font-semibold truncate flex items-center gap-1.5">
+                    <Download className="w-3.5 h-3.5 wl-accent-text shrink-0" />
+                    Update available ({updateInfo.sizeMB} MB)
+                  </p>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    {updateError
+                      ? updateError
+                      : isDesktopApp
+                        ? 'Installs in-place — no uninstall needed'
+                        : 'Downloads latest Android APK in-place'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={updateStatus === 'downloading'}
+                  onClick={() => void installUpdate()}
+                  className="px-3 py-1.5 rounded-lg wl-btn-accent text-[11px] font-bold shrink-0 flex items-center gap-1.5 cursor-pointer disabled:opacity-75"
+                >
+                  {updateStatus === 'downloading' ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Updating...
+                    </>
+                  ) : (
+                    'Update Now'
+                  )}
+                </button>
+              </div>
+            )}
 
             <div className="space-y-4">
               <div>
