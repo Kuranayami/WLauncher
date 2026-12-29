@@ -12,6 +12,15 @@ export function isCapacitorNative(): boolean {
 }
 
 export function getSavedServerUrl(): string {
+  // When opened directly via a public website tunnel link (e.g. https://...serveousercontent.com)
+  // in a normal web browser, ALWAYS talk to that same origin instead of any stale saved URL!
+  if (!isCapacitorNative() && typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    if (!isLocal && /^https?:$/i.test(window.location.protocol)) {
+      return '';
+    }
+  }
   try {
     return localStorage.getItem(STORAGE_KEY) || '';
   } catch {

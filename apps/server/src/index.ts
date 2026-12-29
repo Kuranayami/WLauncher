@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
@@ -524,7 +525,7 @@ async function main() {
     if (!isLocalHostRequest(req.ip, req.headers)) {
       return reply.code(403).send({ error: 'Only the host can start the backup tunnel.' });
     }
-    return tunnelManager.startLocalhostRun();
+    return tunnelManager.startReliableBackup();
   });
 
   app.post('/api/tunnel/stop', async (req, reply) => {
@@ -605,9 +606,60 @@ async function main() {
     };
   });
 
-  // --- Serve built Web SPA on the same single port when built ---
+  // --- Serve built Web SPA on the same single port when built (with fast gzip for remote website visitors) ---
 
   if (fs.existsSync(WEB_DIST_DIR)) {
+    const gzipCache = new Map<string, Buffer>();
+    const MIME_BY_EXT: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.html': 'text/html; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.json': 'application/json; charset=utf-8',
+    };
+
+    const sendGzippedStatic = (
+      req: { headers: Record<string, string | string[] | undefined> },
+      reply: any,
+      relPath: string,
+      isImmutableAsset: boolean
+    ) => {
+      const normalized = path.normalize(relPath).replace(/^(\.\.(\/|\\|$))+/, '');
+      const absPath = path.resolve(WEB_DIST_DIR, normalized);
+      if (
+        !absPath.startsWith(path.resolve(WEB_DIST_DIR)) ||
+        !fs.existsSync(absPath) ||
+        fs.statSync(absPath).isDirectory()
+      ) {
+        return null;
+      }
+      const ext = path.extname(absPath).toLowerCase();
+      const mime = MIME_BY_EXT[ext];
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (!mime || !/\bgzip\b/i.test(acceptEnc)) {
+        return null;
+      }
+      let gz = gzipCache.get(absPath);
+      if (!gz) {
+        gz = zlib.gzipSync(fs.readFileSync(absPath), { level: 6 });
+        if (gzipCache.size < 64) gzipCache.set(absPath, gz);
+      }
+      reply
+        .header('Content-Type', mime)
+        .header('Content-Encoding', 'gzip')
+        .header('Vary', 'Accept-Encoding')
+        .header('Cache-Control', isImmutableAsset ? 'public, max-age=31536000, immutable' : 'no-cache');
+      return reply.send(gz);
+    };
+
+    app.get('/assets/*', (req, reply) => {
+      const rawUrl = (req.url || '').split('?')[0].replace(/^\/+/, '');
+      const handled = sendGzippedStatic(req, reply, rawUrl, true);
+      if (handled) return handled;
+      return reply.sendFile(rawUrl);
+    });
+
     await app.register(fastifyStatic, {
       root: WEB_DIST_DIR,
       prefix: '/',
@@ -626,6 +678,8 @@ async function main() {
       if (req.url.startsWith('/api/') || req.url.startsWith('/socket.io')) {
         return reply.code(404).send({ error: 'Not found' });
       }
+      const handled = sendGzippedStatic(req, reply, 'index.html', false);
+      if (handled) return handled;
       return reply.sendFile('index.html');
     });
   }

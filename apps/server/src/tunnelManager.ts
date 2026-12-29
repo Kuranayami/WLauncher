@@ -40,7 +40,7 @@ function getLanIpv4Addresses(): string[] {
 export class TunnelManager {
   private proc: ChildProcess | null = null;
   private publicUrl: string | null = null;
-  private provider: 'cloudflared' | 'localhost-run' | 'custom' | 'none' = 'none';
+  private provider: 'cloudflared' | 'serveo' | 'localhost-run' | 'custom' | 'none' = 'none';
   private lastError: string | undefined;
   private dnsWarning: string | undefined;
   private readonly port: number;
@@ -99,7 +99,7 @@ export class TunnelManager {
 
   async startCloudflared(): Promise<TunnelStatus> {
     this.lastError = undefined;
-    if (this.proc && this.publicUrl) {
+    if (this.proc && this.publicUrl && this.provider === 'cloudflared') {
       return this.getStatus();
     }
 
@@ -132,7 +132,7 @@ export class TunnelManager {
           const okV4 = await this.verifyIpv4Dns(this.publicUrl);
           if (!okV4) {
             this.dnsWarning =
-              'Your ISP router DNS did not return an IPv4 address for this trycloudflare.com link yet. If friends get stuck on "Connecting...", have them set Private DNS to 1.1.1.1 (one.one.one.one) OR switch to Backup Tunnel (lhr.life) below.';
+              'Your ISP DNS did not return an IPv4 address for this trycloudflare.com link. Friends on other Wi-Fi or mobile data may fail to load it — click "Public Link (Serveo)" instead for instant universal access.';
           } else {
             this.dnsWarning = undefined;
           }
@@ -188,6 +188,99 @@ export class TunnelManager {
         void finish();
       });
     });
+  }
+
+  async startServeo(): Promise<TunnelStatus> {
+    this.lastError = undefined;
+    this.dnsWarning = undefined;
+    if (this.proc && this.publicUrl && this.provider === 'serveo') {
+      return this.getStatus();
+    }
+
+    this.stop();
+
+    return new Promise((resolve) => {
+      const nullHostFile = process.platform === 'win32' ? 'NUL' : '/dev/null';
+      const child = spawn(
+        'ssh',
+        [
+          '-T',
+          '-o',
+          'StrictHostKeyChecking=no',
+          '-o',
+          `UserKnownHostsFile=${nullHostFile}`,
+          '-o',
+          'ConnectTimeout=10',
+          '-o',
+          'ServerAliveInterval=30',
+          '-o',
+          'ExitOnForwardFailure=yes',
+          '-R',
+          `80:127.0.0.1:${this.port}`,
+          'serveo.net',
+        ],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      this.proc = child;
+      this.provider = 'serveo';
+
+      let settled = false;
+      const finish = async () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve(await this.getStatus());
+      };
+
+      const timeout = setTimeout(() => {
+        if (!this.publicUrl) {
+          this.lastError = 'Timed out connecting to Serveo public tunnel.';
+        }
+        void finish();
+      }, 16000);
+
+      const handleChunk = (chunk: Buffer) => {
+        const text = chunk.toString('utf-8');
+        const match = text.match(/https:\/\/[a-zA-Z0-9.-]+\.(?:serveousercontent\.com|serveo\.net)/);
+        if (match && !this.publicUrl) {
+          this.publicUrl = match[0];
+          this.lastError = undefined;
+          this.dnsWarning = undefined;
+          void finish();
+        }
+      };
+
+      child.stdout?.on('data', handleChunk);
+      child.stderr?.on('data', handleChunk);
+
+      child.on('exit', (code) => {
+        if (this.proc === child) {
+          this.proc = null;
+          if (!this.publicUrl) {
+            this.lastError = `Serveo tunnel exited with code ${code ?? 'unknown'}.`;
+          }
+          this.publicUrl = null;
+          this.provider = 'none';
+        }
+        void finish();
+      });
+
+      child.on('error', (err) => {
+        this.lastError = `Serveo tunnel unavailable: ${err.message}`;
+        this.proc = null;
+        this.publicUrl = null;
+        this.provider = 'none';
+        void finish();
+      });
+    });
+  }
+
+  async startReliableBackup(): Promise<TunnelStatus> {
+    const serveoStatus = await this.startServeo();
+    if (serveoStatus.publicUrl) {
+      return serveoStatus;
+    }
+    return this.startLocalhostRun();
   }
 
   async startLocalhostRun(): Promise<TunnelStatus> {

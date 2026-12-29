@@ -224,7 +224,7 @@ export interface TunnelStatus {
   localUrl: string;
   lanUrls: string[];
   publicUrl: string | null;
-  provider: 'cloudflared' | 'localhost-run' | 'custom' | 'none';
+  provider: 'cloudflared' | 'serveo' | 'localhost-run' | 'custom' | 'none';
   running: boolean;
   cloudflaredInstalled: boolean;
   error?: string;

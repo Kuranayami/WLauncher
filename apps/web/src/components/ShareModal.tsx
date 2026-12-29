@@ -97,10 +97,14 @@ export function ShareModal({
   };
 
   useEffect(() => {
-    if (open) {
-      void fetchStatus();
-    }
-  }, [open]);
+    if (!open) return;
+    void fetchStatus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -164,8 +168,14 @@ export function ShareModal({
       : withRoomQuery(window.location.origin);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 wl-animate-fade">
-      <div className="wl-animate-modal w-full max-w-xl wl-bg-panel border rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 wl-animate-fade"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="wl-animate-modal w-full max-w-xl wl-bg-panel border rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+      >
         <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <Link2 className="w-5 h-5 text-cyan-400" />
@@ -187,14 +197,14 @@ export function ShareModal({
 
         <div className="p-5 overflow-y-auto space-y-5">
           {/* Public HTTPS Link Section */}
-          <div className="p-4 rounded-xl bg-[#0b0d14] border border-white/10 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+          <div className="p-4 rounded-xl wl-bg-input border space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
-                <Globe className="w-4 h-4 text-violet-400" />
-                <span className="text-xs font-semibold text-white">Public HTTPS Invite Link (Internet)</span>
+                <Globe className="w-4 h-4 wl-accent-text" />
+                <span className="text-xs font-semibold text-white">Public Website Link (Any Wi-Fi / Mobile Data)</span>
               </div>
               {isLocalHost && (
-                status?.publicUrl && (status.provider === 'cloudflared' || status.provider === 'localhost-run') ? (
+                status?.publicUrl && (status.provider === 'cloudflared' || status.provider === 'serveo' || status.provider === 'localhost-run') ? (
                   <div className="flex items-center gap-1.5">
                     {status.provider === 'cloudflared' && (
                       <button
@@ -202,9 +212,9 @@ export function ShareModal({
                         disabled={loadingTunnel}
                         onClick={() => void handleStartBackupTunnel()}
                         className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-medium cursor-pointer disabled:opacity-50"
-                        title="Switch to wildcard-DNS backup tunnel if ISP DNS blocks trycloudflare.com"
+                        title="Switch to Serveo public HTTPS link (works on every ISP DNS)"
                       >
-                        Switch to lhr.life
+                        Switch to Serveo
                       </button>
                     )}
                     <button
@@ -214,7 +224,7 @@ export function ShareModal({
                       className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
                     >
                       <StopCircle className="w-3.5 h-3.5" />
-                      Stop Tunnel
+                      Stop Link
                     </button>
                   </div>
                 ) : (
@@ -222,19 +232,20 @@ export function ShareModal({
                     <button
                       type="button"
                       disabled={loadingTunnel}
-                      onClick={() => void handleStartTunnel()}
+                      onClick={() => void handleStartBackupTunnel()}
                       className="px-3 py-1.5 rounded-lg wl-btn-accent text-xs font-bold cursor-pointer disabled:opacity-50"
+                      title="Recommended: works on every Wi-Fi & mobile ISP DNS without setup"
                     >
-                      {loadingTunnel ? 'Starting Tunnel...' : 'Start Cloudflare Link'}
+                      {loadingTunnel ? 'Starting Link...' : 'Start Public Link'}
                     </button>
                     <button
                       type="button"
                       disabled={loadingTunnel}
-                      onClick={() => void handleStartBackupTunnel()}
+                      onClick={() => void handleStartTunnel()}
                       className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50"
-                      title="Use localhost.run (*.lhr.life) if your ISP DNS has trouble resolving trycloudflare.com"
+                      title="Alternative Cloudflare Quick Tunnel (*.trycloudflare.com)"
                     >
-                      Backup (lhr.life)
+                      Cloudflare
                     </button>
                   </div>
                 )
@@ -242,20 +253,25 @@ export function ShareModal({
             </div>
 
             {status?.publicUrl ? (
-              <div className="flex items-center gap-2 bg-[#121521] border border-emerald-500/30 rounded-lg p-2">
-                <code className="flex-1 text-xs text-emerald-300 truncate">{withRoomQuery(status.publicUrl)}</code>
-                <button
-                  type="button"
-                  onClick={() => copyText('public', withRoomQuery(status.publicUrl!))}
-                  className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
-                >
-                  {copiedKey === 'public' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copiedKey === 'public' ? 'Copied' : 'Copy'}
-                </button>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 wl-bg-elevated border border-emerald-500/35 rounded-lg p-2">
+                  <code className="flex-1 text-xs text-emerald-300 truncate">{withRoomQuery(status.publicUrl)}</code>
+                  <button
+                    type="button"
+                    onClick={() => copyText('public', withRoomQuery(status.publicUrl!))}
+                    className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedKey === 'public' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedKey === 'public' ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <p className="text-[11px] text-emerald-300/80">
+                  Friends on different Wi-Fi or mobile data can open this link directly in Chrome/Safari—no app install required.
+                </p>
               </div>
             ) : (
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Starts a free Cloudflare Quick Tunnel (<code className="text-cyan-300">https://*.trycloudflare.com</code>) pointing to your localhost server so camera & mic work in every friend&apos;s browser.
+                Click <strong className="text-white">Start Public Link</strong> to generate an HTTPS website URL that friends on <strong className="text-slate-200">any Wi-Fi or mobile data</strong> can open directly in their browser (or Android app).
               </p>
             )}
 
@@ -400,14 +416,14 @@ export function ShareModal({
             <div className="sm:col-span-7 space-y-2.5">
               <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
                 <Wifi className="w-4 h-4 text-emerald-400" />
-                Same Wi-Fi / LAN Links
+                Same Wi-Fi Only (Home LAN)
               </div>
               {(status?.lanUrls.length ? status.lanUrls : [window.location.origin]).map((lan) => {
                 const full = withRoomQuery(lan);
                 return (
                   <div
                     key={lan}
-                    className="flex items-center gap-2 bg-[#0b0d14] border border-white/10 rounded-lg p-2"
+                    className="flex items-center gap-2 wl-bg-input border rounded-lg p-2"
                   >
                     <code className="flex-1 text-[11px] text-slate-300 truncate">{full}</code>
                     <button
@@ -423,9 +439,13 @@ export function ShareModal({
               <button
                 type="button"
                 onClick={() => copyText('primary', primaryInviteLink)}
-                className="w-full py-2 rounded-lg bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-xs font-semibold text-violet-200 cursor-pointer"
+                className="w-full py-2 rounded-lg wl-pill-active border text-xs font-semibold cursor-pointer hover:brightness-110 transition"
               >
-                {copiedKey === 'primary' ? 'Invite Link Copied!' : 'Copy Active Invite Link'}
+                {copiedKey === 'primary'
+                  ? 'Invite Link Copied!'
+                  : status?.publicUrl
+                    ? 'Copy Public Website Invite Link'
+                    : 'Copy Same-WiFi Link (Start Public Link above for remote friends)'}
               </button>
             </div>
           </div>
