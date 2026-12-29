@@ -26,6 +26,7 @@ import { SyncedPlayer } from './components/SyncedPlayer';
 import { VideoCallPanel } from './components/VideoCallPanel';
 import { ChatPanel } from './components/ChatPanel';
 import { DesktopTitlebar, isTauriDesktop } from './components/DesktopTitlebar';
+import { UserAvatar } from './components/UserAvatar';
 
 const MediaPickerModal = lazy(() =>
   import('./components/MediaPickerModal').then((m) => ({ default: m.MediaPickerModal }))
@@ -67,14 +68,15 @@ function loadSavedProfile(): UserProfile {
       if (parsed.name) {
         return {
           name: parsed.name,
-          avatarColor: parsed.avatarColor || '#7c3aed',
+          avatarColor: parsed.avatarColor || '#27272a',
+          avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : undefined,
         };
       }
     }
   } catch {
     // ignore
   }
-  return { name: '', avatarColor: '#7c3aed' };
+  return { name: '', avatarColor: '#27272a' };
 }
 
 function loadSavedSession(): SavedSession | null {
@@ -298,6 +300,7 @@ export default function App() {
     const updated: UserProfile = {
       name: res.name || next.name,
       avatarColor: res.avatarColor || next.avatarColor,
+      avatarUrl: res.avatarUrl,
     };
     setProfile(updated);
     try {
@@ -578,10 +581,14 @@ export default function App() {
               type="button"
               onClick={() => setProfileModalOpen(true)}
               title={`Edit Profile (${profile.name || 'Guest'})`}
-              className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold text-white border border-white/25 hover:ring-2 hover:ring-white/60 shadow transition cursor-pointer"
-              style={{ backgroundColor: profile.avatarColor }}
+              className="rounded-full hover:ring-2 hover:ring-white/60 shadow transition cursor-pointer"
             >
-              {(profile.name[0] || '?').toUpperCase()}
+              <UserAvatar
+                name={profile.name}
+                avatarUrl={profile.avatarUrl}
+                className="w-9 h-9 border-white/25"
+                iconClassName="w-4 h-4"
+              />
             </button>
           </div>
         </nav>

@@ -45,6 +45,17 @@ function randomColor(): string {
   return AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
 }
 
+const MAX_AVATAR_DATA_URL_LEN = 65536; // 64 KB max base64 avatar
+const SAFE_AVATAR_DATA_RE = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+
+function sanitizeAvatarUrl(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_AVATAR_DATA_URL_LEN) return undefined;
+  if (SAFE_AVATAR_DATA_RE.test(trimmed)) return trimmed;
+  return undefined;
+}
+
 function slugify(input: string): string {
   const base = input
     .toLowerCase()
@@ -193,7 +204,8 @@ export class RoomManager {
   updateMemberProfile(
     socketId: string,
     name: string,
-    avatarColor?: string
+    avatarColor?: string,
+    avatarUrl?: string | null
   ): {
     ok: boolean;
     error?: string;
@@ -202,6 +214,7 @@ export class RoomManager {
     systemMessage?: ChatMessage;
     name?: string;
     avatarColor?: string;
+    avatarUrl?: string;
   } {
     const cleanName = name.trim().slice(0, 28);
     if (!cleanName || cleanName.length < 2) {
@@ -211,20 +224,29 @@ export class RoomManager {
       return { ok: false, error: `Username "${cleanName}" is already taken.` };
     }
 
+    const sanitizedAvatar =
+      avatarUrl === null || avatarUrl === '' ? undefined : sanitizeAvatarUrl(avatarUrl);
+    if (avatarUrl && !sanitizedAvatar) {
+      return { ok: false, error: 'Invalid avatar image format or size (max 64 KB).' };
+    }
+
     const roomId = this.socketToRoom.get(socketId);
     if (!roomId) {
-      return { ok: true, name: cleanName, avatarColor };
+      return { ok: true, name: cleanName, avatarColor, avatarUrl: sanitizedAvatar };
     }
     const room = this.rooms.get(roomId);
     const member = room?.members.get(socketId);
     if (!room || !member) {
-      return { ok: true, name: cleanName, avatarColor };
+      return { ok: true, name: cleanName, avatarColor, avatarUrl: sanitizedAvatar };
     }
 
     const oldName = member.name;
     member.name = cleanName;
     if (avatarColor && /^#[0-9a-fA-F]{6}$/.test(avatarColor)) {
       member.avatarColor = avatarColor;
+    }
+    if (avatarUrl !== undefined) {
+      member.avatarUrl = sanitizedAvatar;
     }
 
     const systemMessage =
@@ -234,7 +256,7 @@ export class RoomManager {
             roomId,
             senderId: 'system',
             senderName: 'WLauncher',
-            avatarColor: '#7c3aed',
+            avatarColor: '#27272a',
             text: `${oldName} changed their name to ${cleanName}.`,
             timestampMs: Date.now(),
             isSystem: true,
@@ -248,6 +270,7 @@ export class RoomManager {
       systemMessage,
       name: member.name,
       avatarColor: member.avatarColor,
+      avatarUrl: member.avatarUrl,
     };
   }
 
@@ -279,7 +302,8 @@ export class RoomManager {
     name: string,
     avatarColor: string | undefined,
     passcode: string | undefined,
-    isLocalHostClient: boolean
+    isLocalHostClient: boolean,
+    avatarUrl?: string
   ): { ok: boolean; error?: string; room?: RoomState; systemMessage?: ChatMessage; leftRoomId?: string } {
     const room = this.rooms.get(roomId);
     if (!room) {
@@ -316,6 +340,7 @@ export class RoomManager {
       id: socketId,
       name: cleanName,
       avatarColor: avatarColor || randomColor(),
+      avatarUrl: sanitizeAvatarUrl(avatarUrl),
       isHost,
       joinedAt: Date.now(),
       inCall: false,
@@ -701,6 +726,7 @@ export class RoomManager {
       senderId: member.id,
       senderName: member.name,
       avatarColor: member.avatarColor,
+      avatarUrl: member.avatarUrl,
       text: clean,
       timestampMs: Date.now(),
       videoTimeSec,

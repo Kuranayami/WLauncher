@@ -19,6 +19,7 @@ export interface FloatingReaction extends ReactionEvent {
 export interface UserProfile {
   name: string;
   avatarColor: string;
+  avatarUrl?: string;
 }
 
 export function useRoom(serverUrl: string) {
@@ -80,6 +81,7 @@ export function useRoom(serverUrl: string) {
             roomId: prevJoin.roomId,
             name: prevJoin.profile.name,
             avatarColor: prevJoin.profile.avatarColor,
+            avatarUrl: prevJoin.profile.avatarUrl,
             passcode: prevJoin.passcode,
           },
           (res) => {
@@ -191,22 +193,33 @@ export function useRoom(serverUrl: string) {
   );
 
   const updateProfile = useCallback(
-    (profile: UserProfile): Promise<{ ok: boolean; error?: string; name?: string; avatarColor?: string }> => {
+    (
+      profile: UserProfile
+    ): Promise<{ ok: boolean; error?: string; name?: string; avatarColor?: string; avatarUrl?: string }> => {
       return new Promise((resolve) => {
         const sock = socketRef.current;
         if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
-        sock.emit('profile:update', { name: profile.name, avatarColor: profile.avatarColor }, (res) => {
-          if (res.ok && lastJoinedRef.current) {
-            lastJoinedRef.current = {
-              ...lastJoinedRef.current,
-              profile: {
-                name: res.name || profile.name,
-                avatarColor: res.avatarColor || profile.avatarColor,
-              },
-            };
+        sock.emit(
+          'profile:update',
+          {
+            name: profile.name,
+            avatarColor: profile.avatarColor,
+            avatarUrl: profile.avatarUrl ?? null,
+          },
+          (res) => {
+            if (res.ok && lastJoinedRef.current) {
+              lastJoinedRef.current = {
+                ...lastJoinedRef.current,
+                profile: {
+                  name: res.name || profile.name,
+                  avatarColor: res.avatarColor || profile.avatarColor,
+                  avatarUrl: res.avatarUrl,
+                },
+              };
+            }
+            resolve(res);
           }
-          resolve(res);
-        });
+        );
       });
     },
     []
@@ -219,7 +232,13 @@ export function useRoom(serverUrl: string) {
         if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
         sock.emit(
           'room:join',
-          { roomId, name: profile.name, avatarColor: profile.avatarColor, passcode },
+          {
+            roomId,
+            name: profile.name,
+            avatarColor: profile.avatarColor,
+            avatarUrl: profile.avatarUrl,
+            passcode,
+          },
           (res) => {
             if (res.ok && res.room) {
               lastJoinedRef.current = { roomId, profile, passcode };

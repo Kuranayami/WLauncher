@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { RoomState, RoomSummary } from '@wlauncher/shared';
 import type { UserProfile } from '../hooks/useRoom';
+import { UserAvatar } from './UserAvatar';
 
 interface RoomSidebarProps {
   rooms: RoomSummary[];
@@ -328,14 +329,12 @@ export function RoomSidebar({
                   className="px-2 py-1.5 rounded-lg flex items-center justify-between gap-2 bg-white/[0.02]"
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <div
-                      className={`w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0 ${
-                        speaking ? 'ring-2 ring-emerald-400' : ''
-                      }`}
-                      style={{ backgroundColor: m.avatarColor }}
-                    >
-                      {m.name[0]?.toUpperCase() || '?'}
-                    </div>
+                    <UserAvatar
+                      name={m.name}
+                      avatarUrl={m.avatarUrl}
+                      className={`w-7 h-7 ${speaking ? 'ring-2 ring-emerald-400' : ''}`}
+                      iconClassName="w-3.5 h-3.5"
+                    />
                     <div className="min-w-0">
                       <p className="text-xs font-medium text-slate-100 truncate flex items-center gap-1">
                         {m.name}
@@ -444,15 +443,15 @@ export function RoomSidebar({
           title="Edit your display name & avatar"
         >
           <div className="flex items-center gap-2 min-w-0">
-            <div
-              className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0"
-              style={{ backgroundColor: profile.avatarColor }}
-            >
-              {(profile.name[0] || '?').toUpperCase()}
-            </div>
+            <UserAvatar
+              name={profile.name}
+              avatarUrl={profile.avatarUrl}
+              className="w-7 h-7"
+              iconClassName="w-3.5 h-3.5"
+            />
             <div className="min-w-0 text-left">
               <p className="text-xs font-bold text-white truncate">{profile.name || 'Guest'}</p>
-              <p className="text-[10px] text-slate-400">Edit username</p>
+              <p className="text-[10px] text-slate-400">Edit profile &amp; photo</p>
             </div>
           </div>
           <Pencil className="w-3.5 h-3.5 text-slate-400 shrink-0" />

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { RoomMember } from '@wlauncher/shared';
 import type { PeerConnectionStatus } from '../hooks/useWebRTC';
+import { UserAvatar } from './UserAvatar';
 
 interface PeerTileProps {
   member: RoomMember;
@@ -138,14 +139,14 @@ function PeerTile({
       )}
       {!hasLiveVideo && (
         <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center wl-bg-elevated">
-          <div
-            className={`rounded-full flex items-center justify-center font-bold text-white shadow-lg transition-transform ${
+          <UserAvatar
+            name={member.name}
+            avatarUrl={member.avatarUrl}
+            className={`shadow-lg transition-transform ${
               isSpeaking ? 'scale-105 ring-4 ring-emerald-400/40' : ''
-            } ${compact ? 'w-8 h-8 text-xs sm:w-11 sm:h-11 sm:text-base' : 'w-16 h-16 text-xl'}`}
-            style={{ backgroundColor: member.avatarColor }}
-          >
-            {member.name[0]?.toUpperCase() || '?'}
-          </div>
+            } ${compact ? 'w-9 h-9 sm:w-11 sm:h-11' : 'w-16 h-16'}`}
+            iconClassName={compact ? 'w-4 h-4 sm:w-5 sm:h-5' : 'w-7 h-7'}
+          />
         </div>
       )}
 

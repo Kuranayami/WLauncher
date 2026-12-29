@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Clock, EyeOff, MessageSquare, Send } from 'lucide-react';
 import { formatTimeSec, type ChatMessage } from '@wlauncher/shared';
+import { UserAvatar } from './UserAvatar';
 
 const CHAT_EMOJIS = ['🔥', '😂', '😭', '😱', '❤️', '👏'];
 
@@ -105,12 +106,12 @@ export function ChatPanel({
 
           return (
             <div key={msg.id} className="flex items-start gap-2.5 group">
-              <div
-                className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0 mt-0.5"
-                style={{ backgroundColor: msg.avatarColor }}
-              >
-                {msg.senderName[0]?.toUpperCase() || '?'}
-              </div>
+              <UserAvatar
+                name={msg.senderName}
+                avatarUrl={msg.avatarUrl}
+                className="w-7 h-7 mt-0.5"
+                iconClassName="w-3.5 h-3.5"
+              />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-xs font-semibold text-white">{msg.senderName}</span>

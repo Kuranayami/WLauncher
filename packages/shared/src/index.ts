@@ -162,6 +162,7 @@ export interface RoomMember {
   id: string;
   name: string;
   avatarColor: string;
+  avatarUrl?: string;
   isHost: boolean;
   joinedAt: number;
   inCall: boolean;
@@ -179,6 +180,7 @@ export interface ChatMessage {
   senderId: string;
   senderName: string;
   avatarColor: string;
+  avatarUrl?: string;
   text: string;
   timestampMs: number;
   videoTimeSec?: number;
@@ -356,6 +358,7 @@ export interface JoinRoomRequest {
   roomId: string;
   name: string;
   avatarColor?: string;
+  avatarUrl?: string;
   passcode?: string;
 }
 
@@ -395,7 +398,10 @@ export interface ClientToServerEvents {
   'room:delete': (roomId: string, cb: (res: { ok: boolean; error?: string }) => void) => void;
   'room:join': (req: JoinRoomRequest, cb: (res: JoinRoomResponse) => void) => void;
   'room:leave': (roomId: string) => void;
-  'profile:update': (req: { name: string; avatarColor?: string }, cb: (res: { ok: boolean; error?: string; name?: string; avatarColor?: string }) => void) => void;
+  'profile:update': (
+    req: { name: string; avatarColor?: string; avatarUrl?: string | null },
+    cb: (res: { ok: boolean; error?: string; name?: string; avatarColor?: string; avatarUrl?: string }) => void
+  ) => void;
   'room:settings': (req: { roomId: string; hostOnlyControl?: boolean; waitForBuffering?: boolean; passcode?: string | null }) => void;
   'playback:command': (cmd: PlaybackCommand) => void;
   'playback:buffering': (req: { roomId: string; isBuffering: boolean; bufferProgress?: number; readyToPlay?: boolean }) => void;

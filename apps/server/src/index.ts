@@ -675,7 +675,7 @@ async function main() {
     });
 
     socket.on('profile:update', (req, cb) => {
-      const res = roomManager.updateMemberProfile(socket.id, req.name, req.avatarColor);
+      const res = roomManager.updateMemberProfile(socket.id, req.name, req.avatarColor, req.avatarUrl);
       if (!res.ok) {
         cb({ ok: false, error: res.error });
         return;
@@ -686,7 +686,7 @@ async function main() {
           io.to(res.roomId).emit('chat:message', res.systemMessage);
         }
       }
-      cb({ ok: true, name: res.name, avatarColor: res.avatarColor });
+      cb({ ok: true, name: res.name, avatarColor: res.avatarColor, avatarUrl: res.avatarUrl });
     });
 
     socket.on('room:join', (req, cb) => {
@@ -697,7 +697,8 @@ async function main() {
         req.name,
         req.avatarColor,
         req.passcode,
-        isLocalClient
+        isLocalClient,
+        req.avatarUrl
       );
 
       if (!result.ok || !result.room) {

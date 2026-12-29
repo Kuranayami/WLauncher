@@ -1,17 +1,7 @@
-import { useEffect, useState } from 'react';
-import { Check, UserPen, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Camera, Check, ImagePlus, Trash2, UserPen, X } from 'lucide-react';
 import type { UserProfile } from '../hooks/useRoom';
-
-const AVATAR_COLORS = [
-  '#7c3aed',
-  '#ec4899',
-  '#06b6d4',
-  '#10b981',
-  '#f59e0b',
-  '#ef4444',
-  '#3b82f6',
-  '#a855f7',
-];
+import { processAvatarImageFile, UserAvatar } from './UserAvatar';
 
 interface ProfileModalProps {
   open: boolean;
@@ -22,23 +12,55 @@ interface ProfileModalProps {
 
 export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalProps) {
   const [name, setName] = useState(profile.name);
-  const [avatarColor, setAvatarColor] = useState(profile.avatarColor);
+  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(profile.avatarUrl);
+  const [processingImg, setProcessingImg] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setName(profile.name);
-    setAvatarColor(profile.avatarColor);
+    setAvatarUrl(profile.avatarUrl);
     setError(null);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, profile.name, profile.avatarColor, onClose]);
+  }, [open, profile.name, profile.avatarUrl, onClose]);
 
   if (!open) return null;
+
+  const handleFileSelected = async (file?: File | null) => {
+    if (!file) return;
+    setProcessingImg(true);
+    setError(null);
+    try {
+      const processed = await processAvatarImageFile(file);
+      setAvatarUrl(processed);
+    } catch (err) {
+      setError((err as Error).message || 'Could not load image.');
+    } finally {
+      setProcessingImg(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) {
+          e.preventDefault();
+          void handleFileSelected(f);
+          break;
+        }
+      }
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,7 +71,11 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
     }
     setSaving(true);
     setError(null);
-    const res = await onSave({ name: clean, avatarColor });
+    const res = await onSave({
+      name: clean,
+      avatarColor: profile.avatarColor || '#27272a',
+      avatarUrl,
+    });
     setSaving(false);
     if (!res.ok) {
       setError(res.error || 'Could not update profile.');
@@ -61,21 +87,28 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
   return (
     <div
       onClick={onClose}
+      onPaste={handlePaste}
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 wl-animate-fade"
     >
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          const f = e.dataTransfer.files?.[0];
+          if (f) void handleFileSelected(f);
+        }}
         className="w-full max-w-md wl-bg-panel border rounded-3xl shadow-2xl overflow-hidden wl-animate-modal"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl wl-btn-accent flex items-center justify-center">
-              <UserPen className="w-4 h-4 text-white" />
+              <UserPen className="w-4 h-4" />
             </div>
             <div>
               <h3 className="text-sm font-extrabold text-white">Edit Your Profile</h3>
-              <p className="text-[11px] text-slate-400">Usernames are unique across active rooms</p>
+              <p className="text-[11px] text-slate-400">Set your display name &amp; profile picture</p>
             </div>
           </div>
           <button
@@ -87,14 +120,66 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
-          <div className="flex items-center gap-3">
-            <div
-              className="w-12 h-12 rounded-full flex items-center justify-center text-white font-bold text-lg shrink-0 border border-white/20 shadow"
-              style={{ backgroundColor: avatarColor }}
+        <div className="p-5 space-y-5">
+          {/* Avatar Picture Upload Area */}
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={processingImg}
+              className="relative group rounded-full shrink-0 cursor-pointer focus:outline-none focus:ring-2 focus:ring-white/40"
+              title="Click to upload profile picture"
             >
-              {(name.trim()[0] || '?').toUpperCase()}
+              <UserAvatar
+                name={name}
+                avatarUrl={avatarUrl}
+                className="w-20 h-20 border-2 border-white/20 shadow-lg"
+                iconClassName="w-8 h-8"
+              />
+              <div className="absolute inset-0 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
+                <Camera className="w-5 h-5 text-white" />
+              </div>
+            </button>
+
+            <div className="flex-1 min-w-0 space-y-2">
+              <p className="text-xs font-semibold text-white">Profile Picture</p>
+              <p className="text-[11px] text-slate-400 leading-snug">
+                Choose a photo, drag &amp; drop, or paste an image. Automatically cropped &amp; synced to friends.
+              </p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={processingImg}
+                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  {processingImg ? 'Processing...' : avatarUrl ? 'Change Photo' : 'Upload Photo'}
+                </button>
+                {avatarUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setAvatarUrl(undefined)}
+                    className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-medium text-rose-200 flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove
+                  </button>
+                )}
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/*"
+                className="hidden"
+                onChange={(e) => void handleFileSelected(e.target.files?.[0])}
+              />
             </div>
+          </div>
+
+          {/* Display Name */}
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1.5">Display Name</label>
             <input
               type="text"
               value={name}
@@ -102,28 +187,8 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
               maxLength={28}
               placeholder="Enter unique display name..."
               autoFocus
-              className="flex-1 wl-bg-input border focus:border-white/30 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none"
+              className="w-full wl-bg-input border focus:border-white/30 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none"
             />
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-400 mb-2">Avatar Color</label>
-            <div className="flex items-center gap-2 flex-wrap">
-              {AVATAR_COLORS.map((color) => (
-                <button
-                  key={color}
-                  type="button"
-                  onClick={() => setAvatarColor(color)}
-                  className={`w-7 h-7 rounded-full transition cursor-pointer ${
-                    avatarColor === color
-                      ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0c0f1a] scale-110'
-                      : 'opacity-75 hover:opacity-100'
-                  }`}
-                  style={{ backgroundColor: color }}
-                  aria-label={`Color ${color}`}
-                />
-              ))}
-            </div>
           </div>
 
           {error && (
@@ -132,7 +197,7 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-2">
+          <div className="flex items-center justify-end gap-2 pt-1">
             <button
               type="button"
               onClick={onClose}
@@ -142,7 +207,7 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
             </button>
             <button
               type="submit"
-              disabled={saving || !name.trim()}
+              disabled={saving || processingImg || !name.trim()}
               className="px-4 py-2 rounded-xl wl-btn-accent disabled:opacity-45 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >
               <Check className="w-3.5 h-3.5" />

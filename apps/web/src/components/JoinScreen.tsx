@@ -3,12 +3,14 @@ import {
   Camera,
   Film,
   Globe,
+  ImagePlus,
   Lock,
   Palette,
   Plus,
   QrCode,
   Radio,
   Sparkles,
+  Trash2,
   Tv,
   Users,
   Video,
@@ -19,17 +21,7 @@ import {
 import type { RoomSummary, ServerInfo } from '@wlauncher/shared';
 import type { UserProfile } from '../hooks/useRoom';
 import { getRecentHostUrls, isCapacitorNative, parseHostInviteInput } from '../lib/socket';
-
-const AVATAR_COLORS = [
-  '#7c3aed',
-  '#ec4899',
-  '#06b6d4',
-  '#10b981',
-  '#f59e0b',
-  '#ef4444',
-  '#3b82f6',
-  '#a855f7',
-];
+import { processAvatarImageFile, UserAvatar } from './UserAvatar';
 
 interface JoinScreenProps {
   connected: boolean;
@@ -59,7 +51,9 @@ export function JoinScreen({
   onOpenThemePicker,
 }: JoinScreenProps) {
   const [name, setName] = useState(initialProfile.name);
-  const [avatarColor, setAvatarColor] = useState(initialProfile.avatarColor);
+  const [avatarUrl, setAvatarUrl] = useState<string | undefined>(initialProfile.avatarUrl);
+  const [processingAvatar, setProcessingAvatar] = useState(false);
+  const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState(initialRoomId || 'anime-theater');
   const [passcode, setPasscode] = useState('');
   const [joining, setJoining] = useState(false);
@@ -159,6 +153,21 @@ export function JoinScreen({
     }
   }, [rooms, selectedRoomId]);
 
+  const handleAvatarFile = async (file?: File | null) => {
+    if (!file) return;
+    setProcessingAvatar(true);
+    setError(null);
+    try {
+      const processed = await processAvatarImageFile(file);
+      setAvatarUrl(processed);
+    } catch (err) {
+      setError((err as Error).message || 'Could not load profile picture.');
+    } finally {
+      setProcessingAvatar(false);
+      if (avatarFileInputRef.current) avatarFileInputRef.current.value = '';
+    }
+  };
+
   const handleJoin = async (roomIdToJoin?: string, passcodeOverride?: string) => {
     const cleanName = name.trim();
     if (cleanName.length < 2) {
@@ -169,7 +178,11 @@ export function JoinScreen({
     const effectivePasscode = passcodeOverride !== undefined ? passcodeOverride : passcode;
     setError(null);
     setJoining(true);
-    const res = await onJoinRoom(targetId, { name: cleanName, avatarColor }, effectivePasscode);
+    const res = await onJoinRoom(
+      targetId,
+      { name: cleanName, avatarColor: initialProfile.avatarColor || '#27272a', avatarUrl },
+      effectivePasscode
+    );
     setJoining(false);
     if (!res.ok) {
       setError(res.error || 'Could not join room.');
@@ -271,14 +284,25 @@ export function JoinScreen({
 
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">Your Display Name</label>
+                <label className="block text-xs font-medium text-slate-300 mb-2">Profile Picture &amp; Name</label>
                 <div className="flex items-center gap-3">
-                  <div
-                    className="w-11 h-11 rounded-full flex items-center justify-center text-white font-bold text-lg shrink-0 shadow-inner border border-white/15"
-                    style={{ backgroundColor: avatarColor }}
+                  <button
+                    type="button"
+                    onClick={() => avatarFileInputRef.current?.click()}
+                    disabled={processingAvatar}
+                    className="relative group rounded-full shrink-0 cursor-pointer focus:outline-none focus:ring-2 focus:ring-white/40"
+                    title="Upload profile picture"
                   >
-                    {(name.trim()[0] || '?').toUpperCase()}
-                  </div>
+                    <UserAvatar
+                      name={name}
+                      avatarUrl={avatarUrl}
+                      className="w-14 h-14 border-2 border-white/20 shadow"
+                      iconClassName="w-6 h-6"
+                    />
+                    <div className="absolute inset-0 rounded-full bg-black/55 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
+                      <Camera className="w-4 h-4 text-white" />
+                    </div>
+                  </button>
                   <input
                     type="text"
                     value={name}
@@ -288,27 +312,38 @@ export function JoinScreen({
                     }}
                     placeholder="e.g. Gojo, Yuki, Alex..."
                     maxLength={28}
-                    className="w-full bg-[#0b0d14] border border-white/10 focus:border-violet-500 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none transition"
+                    className="w-full wl-bg-input border focus:border-white/30 rounded-xl px-3.5 py-2.5 text-sm text-white outline-none transition"
                   />
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-400 mb-2">Avatar Color</label>
-                <div className="flex items-center gap-2 flex-wrap">
-                  {AVATAR_COLORS.map((color) => (
-                    <button
-                      key={color}
-                      type="button"
-                      onClick={() => setAvatarColor(color)}
-                      className={`w-7 h-7 rounded-full transition cursor-pointer ${
-                        avatarColor === color ? 'ring-2 ring-white ring-offset-2 ring-offset-[#121521] scale-110' : 'opacity-75 hover:opacity-100'
-                      }`}
-                      style={{ backgroundColor: color }}
-                      aria-label={`Select color ${color}`}
-                    />
-                  ))}
-                </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => avatarFileInputRef.current?.click()}
+                  disabled={processingAvatar}
+                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 transition cursor-pointer"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  {processingAvatar ? 'Processing...' : avatarUrl ? 'Change Picture' : 'Upload Picture'}
+                </button>
+                {avatarUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setAvatarUrl(undefined)}
+                    className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-medium text-rose-200 flex items-center gap-1 transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove
+                  </button>
+                )}
+                <input
+                  ref={avatarFileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif,image/*"
+                  className="hidden"
+                  onChange={(e) => void handleAvatarFile(e.target.files?.[0])}
+                />
               </div>
             </div>
           </div>
