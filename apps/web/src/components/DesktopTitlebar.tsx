@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Check, Copy, Download, Loader2, Minus, Palette, RefreshCw, Square, Tv, X } from 'lucide-react';
 import { useAppUpdater } from '../hooks/useAppUpdater';
 
@@ -52,8 +52,26 @@ export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: De
   const { status, progress, statusMessage, updateInfo, error, buildMeta, checkForUpdates, installUpdate } =
     useAppUpdater();
   const [justCheckedUpToDate, setJustCheckedUpToDate] = useState(false);
+  const desktop = isTauriDesktop();
 
-  if (!isTauriDesktop()) return null;
+  useEffect(() => {
+    if (!desktop) return;
+    const syncMax = async () => {
+      const win = getTauriWin();
+      if (win) {
+        const isMax = await win.isMaximized().catch(() => false);
+        setMaximized(Boolean(isMax));
+      } else {
+        const isMax = await fallbackInvoke<boolean>('window_is_maximized');
+        if (typeof isMax === 'boolean') setMaximized(isMax);
+      }
+    };
+    void syncMax();
+    window.addEventListener('resize', syncMax);
+    return () => window.removeEventListener('resize', syncMax);
+  }, [desktop]);
+
+  if (!desktop) return null;
 
   const handleManualCheck = async () => {
     setJustCheckedUpToDate(false);
@@ -62,23 +80,12 @@ export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: De
     window.setTimeout(() => setJustCheckedUpToDate(false), 3000);
   };
 
-  const handleMouseDownDrag = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('button, a, input, select')) return;
-    const win = getTauriWin();
-    if (win) {
-      void win.startDragging().catch(() => {});
-    } else {
-      void fallbackInvoke('plugin:window|start_dragging');
-    }
-  };
-
   const handleMinimize = async () => {
     const win = getTauriWin();
     if (win) {
       await win.minimize().catch(() => {});
     } else {
-      await fallbackInvoke('plugin:window|minimize');
+      await fallbackInvoke('window_minimize');
     }
   };
 
@@ -89,8 +96,8 @@ export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: De
       const isMax = await win.isMaximized().catch(() => !maximized);
       setMaximized(Boolean(isMax));
     } else {
-      await fallbackInvoke('plugin:window|toggle_maximize');
-      setMaximized((m) => !m);
+      const isMax = await fallbackInvoke<boolean>('window_toggle_maximize');
+      setMaximized(typeof isMax === 'boolean' ? isMax : !maximized);
     }
   };
 
@@ -102,18 +109,13 @@ export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: De
         await win.close().catch(() => {});
       });
     } else {
-      await fallbackInvoke('plugin:window|hide');
+      await fallbackInvoke('window_close');
     }
   };
 
   return (
     <div
       data-tauri-drag-region
-      onMouseDown={handleMouseDownDrag}
-      onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest('button, a, input, select')) return;
-        void handleToggleMaximize();
-      }}
       style={{
         background: 'var(--wl-titlebar-bg)',
         borderBottom: '1px solid var(--wl-border)',

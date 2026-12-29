@@ -55,12 +55,14 @@ export function ShareModal({
   const fetchStatus = async () => {
     try {
       const [tunnelRes, iceRes] = await Promise.all([
-        fetch(`${base}/api/tunnel/status`),
+        fetch(`${base}/api/tunnel/status?room=${encodeURIComponent(room.id)}`),
         fetch(`${base}/api/webrtc/ice`),
       ]);
       if (tunnelRes.ok) {
         const data: TunnelStatus = await tunnelRes.json();
-        setStatus(data);
+        if (data && Array.isArray(data.lanUrls)) {
+          setStatus(data);
+        }
       }
       if (iceRes.ok) {
         const ice = (await iceRes.json()) as { hasTurn?: boolean };
@@ -73,26 +75,30 @@ export function ShareModal({
 
   const handleSaveTurn = async (clear = false) => {
     setTurnMsg(null);
-    const res = await fetch(`${base}/api/host/ice`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(
-        clear ? { clear: true } : { urls: turnUrls.trim(), username: turnUser.trim(), credential: turnPass.trim() }
-      ),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setTurnMsg(data.error || 'Could not save TURN relay.');
-      return;
-    }
-    setHasTurn(Boolean(data.hasTurn));
-    if (clear) {
-      setTurnUrls('');
-      setTurnUser('');
-      setTurnPass('');
-      setTurnMsg('Cleared custom TURN relay.');
-    } else {
-      setTurnMsg('TURN relay saved! Have friends rejoin the call.');
+    try {
+      const res = await fetch(`${base}/api/host/ice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          clear ? { clear: true } : { urls: turnUrls.trim(), username: turnUser.trim(), credential: turnPass.trim() }
+        ),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setTurnMsg(data.error || 'Could not save TURN relay.');
+        return;
+      }
+      setHasTurn(Boolean(data.hasTurn));
+      if (clear) {
+        setTurnUrls('');
+        setTurnUser('');
+        setTurnPass('');
+        setTurnMsg('Cleared custom TURN relay.');
+      } else {
+        setTurnMsg('TURN relay saved! Have friends rejoin the call.');
+      }
+    } catch {
+      setTurnMsg('Could not reach host server to save TURN relay.');
     }
   };
 
@@ -104,24 +110,67 @@ export function ShareModal({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, room.id, onClose]);
 
   if (!open) return null;
 
   const withRoomQuery = (url: string) => `${url.replace(/\/+$/, '')}/?room=${encodeURIComponent(room.id)}`;
 
   const copyText = (key: string, text: string) => {
-    void navigator.clipboard.writeText(text);
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      } catch {
+        // ignore
+      }
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
     setCopiedKey(key);
     setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1800);
+  };
+
+  const applyTunnelResponse = async (res: Response) => {
+    const data = (await res.json().catch(() => null)) as (TunnelStatus & { error?: string }) | null;
+    if (res.ok && data && Array.isArray(data.lanUrls)) {
+      setStatus(data);
+      // Refresh status with ?room= so QR code embeds the exact active room
+      void fetchStatus();
+    } else {
+      setStatus((prev) =>
+        prev
+          ? { ...prev, error: data?.error || 'Could not update public tunnel link.' }
+          : {
+              running: false,
+              provider: 'none',
+              localUrl: window.location.origin,
+              publicUrl: null,
+              lanUrls: [],
+              cloudflaredInstalled: false,
+              error: data?.error || 'Could not update public tunnel link.',
+            }
+      );
+    }
   };
 
   const handleStartTunnel = async () => {
     setLoadingTunnel(true);
     try {
       const res = await fetch(`${base}/api/tunnel/start`, { method: 'POST' });
-      const data: TunnelStatus = await res.json();
-      setStatus(data);
+      await applyTunnelResponse(res);
+    } catch {
+      setStatus((prev) => (prev ? { ...prev, error: 'Could not reach host server.' } : prev));
     } finally {
       setLoadingTunnel(false);
     }
@@ -131,8 +180,9 @@ export function ShareModal({
     setLoadingTunnel(true);
     try {
       const res = await fetch(`${base}/api/tunnel/start-backup`, { method: 'POST' });
-      const data: TunnelStatus = await res.json();
-      setStatus(data);
+      await applyTunnelResponse(res);
+    } catch {
+      setStatus((prev) => (prev ? { ...prev, error: 'Could not reach host server.' } : prev));
     } finally {
       setLoadingTunnel(false);
     }
@@ -142,30 +192,38 @@ export function ShareModal({
     setLoadingTunnel(true);
     try {
       const res = await fetch(`${base}/api/tunnel/stop`, { method: 'POST' });
-      const data: TunnelStatus = await res.json();
-      setStatus(data);
+      await applyTunnelResponse(res);
+    } catch {
+      setStatus((prev) => (prev ? { ...prev, error: 'Could not reach host server.' } : prev));
     } finally {
       setLoadingTunnel(false);
     }
   };
 
   const handleSaveCustomUrl = async () => {
-    const res = await fetch(`${base}/api/tunnel/custom`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: customUrl.trim() || null }),
-    });
-    if (res.ok) {
-      const data: TunnelStatus = await res.json();
-      setStatus(data);
+    try {
+      const res = await fetch(`${base}/api/tunnel/custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: customUrl.trim() || null }),
+      });
+      await applyTunnelResponse(res);
+    } catch {
+      setStatus((prev) => (prev ? { ...prev, error: 'Could not reach host server.' } : prev));
     }
   };
 
+  const lanUrlsList = Array.isArray(status?.lanUrls) ? status!.lanUrls : [];
+  const isTailscaleUrl = (u: string) => /^https?:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(u);
+  const tailscaleUrls = lanUrlsList.filter(isTailscaleUrl);
+  const homeLanUrls = lanUrlsList.filter((u) => !isTailscaleUrl(u));
   const primaryInviteLink = status?.publicUrl
     ? withRoomQuery(status.publicUrl)
-    : status?.lanUrls[0]
-      ? withRoomQuery(status.lanUrls[0])
-      : withRoomQuery(window.location.origin);
+    : tailscaleUrls[0]
+      ? withRoomQuery(tailscaleUrls[0])
+      : homeLanUrls[0]
+        ? withRoomQuery(homeLanUrls[0])
+        : withRoomQuery(window.location.origin);
 
   return (
     <div
@@ -196,6 +254,43 @@ export function ShareModal({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5">
+          {/* Tailscale Direct P2P Link (Zero Drops, Never Expires, Direct Video Calls!) */}
+          {tailscaleUrls.length > 0 && (
+            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/35 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Shield className="w-4 h-4 text-emerald-400" />
+                  <span className="text-xs font-bold text-white">Tailscale Direct Link (Recommended — Never Drops)</span>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                  Direct P2P
+                </span>
+              </div>
+              {tailscaleUrls.map((tsUrl) => {
+                const full = withRoomQuery(tsUrl);
+                return (
+                  <div
+                    key={tsUrl}
+                    className="flex items-center gap-2 wl-bg-elevated border border-emerald-500/35 rounded-lg p-2"
+                  >
+                    <code className="flex-1 text-xs text-emerald-300 truncate">{full}</code>
+                    <button
+                      type="button"
+                      onClick={() => copyText(`ts-${tsUrl}`, full)}
+                      className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedKey === `ts-${tsUrl}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedKey === `ts-${tsUrl}` ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                );
+              })}
+              <p className="text-[11px] text-emerald-200/85 leading-snug">
+                Direct encrypted connection between Tailscale devices — never times out during 2-hour movies, full 1080p speed, and fixes NAT-blocked video calls!
+              </p>
+            </div>
+          )}
+
           {/* Public HTTPS Link Section */}
           <div className="p-4 rounded-xl wl-bg-input border space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -418,7 +513,7 @@ export function ShareModal({
                 <Wifi className="w-4 h-4 text-emerald-400" />
                 Same Wi-Fi Only (Home LAN)
               </div>
-              {(status?.lanUrls.length ? status.lanUrls : [window.location.origin]).map((lan) => {
+              {(homeLanUrls.length ? homeLanUrls : [window.location.origin]).map((lan) => {
                 const full = withRoomQuery(lan);
                 return (
                   <div

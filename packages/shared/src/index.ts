@@ -408,7 +408,7 @@ export interface ClientToServerEvents {
   'media:set': (req: { roomId: string; media: MediaItem }) => void;
   'media:queue:add': (req: { roomId: string; media: MediaItem }) => void;
   'media:queue:remove': (req: { roomId: string; mediaId: string }) => void;
-  'media:queue:next': (req: { roomId: string }) => void;
+  'media:queue:next': (req: { roomId: string; expectedMediaId?: string }) => void;
   'media:subtitle:add': (req: { roomId: string; subtitle: SubtitleTrack }) => void;
   'chat:send': (req: { roomId: string; text: string; videoTimeSec?: number }) => void;
   'reaction:send': (req: { roomId: string; emoji: string }) => void;

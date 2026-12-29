@@ -30,6 +30,7 @@ interface ActiveWorker {
   startedAtMs: number;
   scanTimer: NodeJS.Timeout;
   exited: boolean;
+  evicted: boolean;
 }
 
 interface HlsSession {
@@ -257,14 +258,23 @@ export class HlsManager {
     }
   }
 
-  private killWorker(worker: ActiveWorker): void {
+  private killWorker(worker: ActiveWorker, evicted = false): void {
     clearInterval(worker.scanTimer);
     worker.exited = true;
+    if (evicted) worker.evicted = true;
     if (!worker.proc.killed) {
       try {
         worker.proc.kill('SIGKILL');
       } catch {
         // ignore
+      }
+    }
+  }
+
+  destroyBySourcePrefix(sourceKeyPrefix: string): void {
+    for (const [id, s] of Array.from(this.sessions.entries())) {
+      if (s.source.sourceKey.startsWith(sourceKeyPrefix)) {
+        this.destroySession(id);
       }
     }
   }
@@ -300,8 +310,9 @@ export class HlsManager {
     const existing = this.sessions.get(id);
     if (existing) {
       existing.lastAccessMs = Date.now();
+      const prevDur = existing.source.durationSec;
       existing.source = desc;
-      if (desc.durationSec > 0 && Math.abs(existing.source.durationSec - desc.durationSec) > 5) {
+      if (desc.durationSec > 0 && Math.abs(prevDur - desc.durationSec) > 5) {
         existing.totalSegments = Math.max(1, Math.ceil(desc.durationSec / SEG_DURATION_SEC));
       }
       return existing;
@@ -370,7 +381,11 @@ export class HlsManager {
     const batchCount = Math.min(BATCH_SEGMENTS, session.totalSegments - clampedStart);
     const endSeg = clampedStart + batchCount - 1;
     const startSec = clampedStart * session.segDuration;
-    const batchDurationSec = batchCount * session.segDuration + 0.5;
+    // Subtract 0.05s from full batches so FFmpeg never opens a truncated 0.5s spillover segment at endSeg + 1!
+    const isFinalBatch = endSeg >= session.totalSegments - 1;
+    const batchDurationSec = isFinalBatch
+      ? batchCount * session.segDuration + 0.5
+      : Math.max(session.segDuration, batchCount * session.segDuration - 0.05);
 
     // Clean exited workers first
     session.workers = session.workers.filter((w) => !w.exited);
@@ -385,7 +400,7 @@ export class HlsManager {
     while (session.workers.length >= MAX_WORKERS_PER_SESSION) {
       session.workers.sort((a, b) => a.startedAtMs - b.startedAtMs);
       const oldest = session.workers.shift();
-      if (oldest) this.killWorker(oldest);
+      if (oldest) this.killWorker(oldest, true);
     }
 
     session.source.onPrioritizeTime?.(startSec);
@@ -508,21 +523,34 @@ export class HlsManager {
       startedAtMs: Date.now(),
       scanTimer,
       exited: false,
+      evicted: false,
     };
     session.workers.push(worker);
 
-    ff.on('exit', () => {
+    const finalizeWorker = () => {
+      if (worker.exited && !session.workers.includes(worker)) return;
       scanCompleted();
       clearInterval(scanTimer);
       worker.exited = true;
       session.workers = session.workers.filter((w) => w !== worker);
-      // Wake any waiters in this worker's range so they either read the final segment or cleanly finish
+      if (!isFinalBatch) {
+        const spillIdx = endSeg + 1;
+        if (!session.readySegments.has(spillIdx)) {
+          try {
+            const spillPath = path.join(session.dir, segFilename(spillIdx));
+            if (fs.existsSync(spillPath)) fs.rmSync(spillPath, { force: true });
+          } catch {}
+        }
+      }
       for (const waitedIdx of Array.from(session.waiters.keys())) {
         if (waitedIdx >= clampedStart && waitedIdx <= endSeg) {
           this.notifySegmentReady(session, waitedIdx);
         }
       }
-    });
+    };
+
+    ff.on('error', finalizeWorker);
+    ff.on('exit', finalizeWorker);
   }
 
   private ensureSegmentPipeline(session: HlsSession, requestedSeg: number): void {
@@ -740,8 +768,9 @@ export class HlsManager {
     });
 
     const deadline = Date.now() + 28_000;
+    let retriggerCount = 0;
     while (!this.hasSegment(session, segIdx)) {
-      if (aborted) return;
+      if (aborted || !this.sessions.has(sessionId)) return;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         reply.code(504).send({ error: 'Timed out waiting for HLS segment' });
@@ -749,28 +778,34 @@ export class HlsManager {
       }
 
       await this.waitForSegmentEvent(session, segIdx, Math.min(remaining, 1500), () => aborted);
-      if (aborted) return;
+      if (aborted || !this.sessions.has(sessionId)) return;
       if (this.hasSegment(session, segIdx)) break;
 
-      // If no worker is currently covering segIdx, give atomic rename 120ms, then fail cleanly (EOF)
       const activeCovering = session.workers.some(
         (w) => !w.exited && segIdx >= w.startSeg && segIdx <= w.endSeg
       );
       if (!activeCovering) {
         await new Promise((r) => setTimeout(r, 120));
         if (this.hasSegment(session, segIdx)) break;
+        if (retriggerCount < 1 && segIdx < session.totalSegments - 2) {
+          retriggerCount += 1;
+          this.ensureSegmentPipeline(session, segIdx);
+          continue;
+        }
         reply.code(404).send({ error: 'Segment unavailable (end of media)' });
         return;
       }
     }
 
-    if (aborted) return;
+    if (aborted || !this.sessions.has(sessionId)) return;
 
     const segPath = path.join(session.dir, segFilename(segIdx));
     try {
       const buf = await fs.promises.readFile(segPath);
       this.diskHits += 1;
-      this.putRamCache(cacheKey, buf);
+      if (this.sessions.has(sessionId)) {
+        this.putRamCache(cacheKey, buf);
+      }
       // Warm next segment in background if already on disk
       if (segIdx + 1 < session.totalSegments && this.hasSegment(session, segIdx + 1)) {
         this.prewarmSegmentToRam(session, segIdx + 1);

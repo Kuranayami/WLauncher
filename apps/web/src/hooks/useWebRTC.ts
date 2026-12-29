@@ -67,6 +67,15 @@ export function useWebRTC({
   inCallRef.current = inCall;
   const audioMutedRef = useRef(audioMuted);
   audioMutedRef.current = audioMuted;
+  const videoEnabledRef = useRef(videoEnabled);
+  videoEnabledRef.current = videoEnabled;
+  const screenSharingRef = useRef(screenSharing);
+  screenSharingRef.current = screenSharing;
+  const onCallStateChangeRef = useRef(onCallStateChange);
+  onCallStateChangeRef.current = onCallStateChange;
+  const mediaPendingRef = useRef(false);
+  const localMonitorKeyRef = useRef<string | null>(null);
+  const lastBroadcastSelfIdRef = useRef<string | null>(null);
   const membersRef = useRef(members);
   membersRef.current = members;
   const selfIdRef = useRef(selfId);
@@ -76,20 +85,25 @@ export function useWebRTC({
   const socketRef = useRef(socket);
   socketRef.current = socket;
 
+  const refreshIceServers = useCallback(async () => {
+    const base = getApiBaseUrl(serverUrl);
+    try {
+      const r = await fetch(`${base}/api/webrtc/ice`, { cache: 'no-store' });
+      const data = r.ok ? ((await r.json()) as { iceServers?: RTCIceServer[] } | null) : null;
+      if (data?.iceServers && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        iceServersRef.current = data.iceServers;
+      }
+    } catch {
+      if (iceServersRef.current.length === 0) {
+        iceServersRef.current = DEFAULT_ICE_SERVERS;
+      }
+    }
+  }, [serverUrl]);
+
   // Fetch host-provided STUN + optional TURN relay servers
   useEffect(() => {
-    const base = getApiBaseUrl(serverUrl);
-    fetch(`${base}/api/webrtc/ice`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { iceServers?: RTCIceServer[] } | null) => {
-        if (data?.iceServers && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-          iceServersRef.current = data.iceServers;
-        }
-      })
-      .catch(() => {
-        iceServersRef.current = DEFAULT_ICE_SERVERS;
-      });
-  }, [serverUrl]);
+    void refreshIceServers();
+  }, [refreshIceServers]);
 
   const attachAudioMonitor = useCallback((peerId: string, stream: MediaStream) => {
     if (stream.getAudioTracks().length === 0) return;
@@ -161,7 +175,14 @@ export function useWebRTC({
         const avg = sum / entry.data.length;
         next[peerId] = avg > 18;
       }
-      setSpeakingPeers(next);
+      setSpeakingPeers((prev) => {
+        const prevKeys = Object.keys(prev);
+        const nextKeys = Object.keys(next);
+        if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+          return prev;
+        }
+        return next;
+      });
     }, 180);
     return () => window.clearInterval(interval);
   }, [inCall, selfId, audioMuted]);
@@ -536,6 +557,7 @@ export function useWebRTC({
         }
         return;
       }
+      if (entry.ignoreOffer || entry.pc.signalingState === 'closed') return;
       if (!entry.pc.remoteDescription) {
         if (entry.pendingIce.length < 64) {
           entry.pendingIce.push(candidate);
@@ -588,13 +610,42 @@ export function useWebRTC({
     }
   }, [inCall, selfId, members, closePeer, getOrCreatePeer, negotiatePeer, processIncomingOffer]);
 
+  // Re-sync local audio monitor & broadcast call state if selfId changes after a socket reconnect
+  useEffect(() => {
+    if (!inCall || !selfId || !roomId) return;
+    if (localMonitorKeyRef.current && localMonitorKeyRef.current !== selfId) {
+      detachAudioMonitor(localMonitorKeyRef.current);
+      localMonitorKeyRef.current = null;
+    }
+    const stream = localStreamRef.current;
+    if (stream && stream.getAudioTracks().length > 0 && localMonitorKeyRef.current !== selfId) {
+      attachAudioMonitor(selfId, stream);
+      localMonitorKeyRef.current = selfId;
+    }
+    if (lastBroadcastSelfIdRef.current !== selfId) {
+      lastBroadcastSelfIdRef.current = selfId;
+      onCallStateChangeRef.current({
+        inCall: true,
+        audioMuted: audioMutedRef.current,
+        videoEnabled: videoEnabledRef.current,
+        screenSharing: screenSharingRef.current,
+      });
+    }
+  }, [inCall, selfId, roomId, attachAudioMonitor, detachAudioMonitor]);
+
   const stopAllLocalMedia = useCallback(() => {
     if (screenStreamRef.current) {
-      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       screenStreamRef.current = null;
     }
     if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((t) => t.stop());
+      localStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       localStreamRef.current = null;
     }
     setLocalStream(null);
@@ -604,144 +655,201 @@ export function useWebRTC({
     for (const peerId of Array.from(peersRef.current.keys())) {
       closePeer(peerId);
     }
-    if (selfId) detachAudioMonitor(selfId);
+    if (localMonitorKeyRef.current) {
+      detachAudioMonitor(localMonitorKeyRef.current);
+      localMonitorKeyRef.current = null;
+    }
+    if (selfIdRef.current) detachAudioMonitor(selfIdRef.current);
+    lastBroadcastSelfIdRef.current = null;
+    bufferedOffersRef.current.clear();
+    earlyIceRef.current.clear();
     stopAllLocalMedia();
     setInCall(false);
     setAudioMuted(false);
     setVideoEnabled(false);
     setScreenSharing(false);
     setCallError(null);
-    onCallStateChange({
+    onCallStateChangeRef.current({
       inCall: false,
       audioMuted: false,
       videoEnabled: false,
       screenSharing: false,
     });
-  }, [closePeer, detachAudioMonitor, selfId, stopAllLocalMedia, onCallStateChange]);
+  }, [closePeer, detachAudioMonitor, stopAllLocalMedia]);
 
-  // Leave call automatically if room changes or unmounts
+  // Reset all call state & resources automatically if room changes or hook unmounts
   useEffect(() => {
     return () => {
-      if (inCallRef.current) {
-        for (const peerId of Array.from(peersRef.current.keys())) {
-          const entry = peersRef.current.get(peerId);
-          if (entry?.disconnectTimer) window.clearTimeout(entry.disconnectTimer);
-          entry?.pc.close();
+      for (const peerId of Array.from(peersRef.current.keys())) {
+        const entry = peersRef.current.get(peerId);
+        if (entry) {
+          if (entry.disconnectTimer) window.clearTimeout(entry.disconnectTimer);
+          entry.pc.ontrack = null;
+          entry.pc.onicecandidate = null;
+          entry.pc.onconnectionstatechange = null;
+          entry.pc.oniceconnectionstatechange = null;
+          entry.pc.onnegotiationneeded = null;
+          entry.pc.close();
         }
-        peersRef.current.clear();
-        stopAllLocalMedia();
       }
+      peersRef.current.clear();
+      bufferedOffersRef.current.clear();
+      earlyIceRef.current.clear();
+      for (const entry of analysersRef.current.values()) {
+        try {
+          entry.source.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      analysersRef.current.clear();
+      localMonitorKeyRef.current = null;
+      lastBroadcastSelfIdRef.current = null;
+      stopAllLocalMedia();
+      setInCall(false);
+      setAudioMuted(false);
+      setVideoEnabled(false);
+      setScreenSharing(false);
+      setRemoteStreams({});
+      setPeerStates({});
+      setSpeakingPeers({});
+      setCallError(null);
     };
   }, [roomId, stopAllLocalMedia]);
 
   const joinCall = useCallback(
     async (withVideo: boolean) => {
+      if (mediaPendingRef.current || inCallRef.current) return;
+      mediaPendingRef.current = true;
       setCallError(null);
-      let stream: MediaStream | null = null;
-      let hasVideo = false;
-      let hasAudio = false;
+      try {
+        await refreshIceServers();
+        let stream: MediaStream | null = null;
+        let hasVideo = false;
+        let hasAudio = false;
 
-      if (!navigator.mediaDevices?.getUserMedia) {
-        setCallError(
-          'Camera/mic requires HTTPS or localhost. Use a Cloudflare Quick Tunnel link when inviting remote friends.'
-        );
-        stream = new MediaStream();
-      } else {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-            video: withVideo
-              ? {
-                  facingMode: 'user',
-                  width: { ideal: 640 },
-                  height: { ideal: 360 },
-                  frameRate: { ideal: 24 },
-                }
-              : false,
-          });
-          hasAudio = stream.getAudioTracks().length > 0;
-          hasVideo = stream.getVideoTracks().length > 0;
-        } catch {
-          // Fallback 1: try audio-only if camera failed
+        if (!navigator.mediaDevices?.getUserMedia) {
+          setCallError(
+            'Camera/mic requires HTTPS or localhost. Use a Cloudflare Quick Tunnel link when inviting remote friends.'
+          );
+          stream = new MediaStream();
+        } else {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
-              audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-              video: false,
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+              video: withVideo
+                ? {
+                    facingMode: 'user',
+                    width: { ideal: 640 },
+                    height: { ideal: 360 },
+                    frameRate: { ideal: 24 },
+                  }
+                : false,
             });
             hasAudio = stream.getAudioTracks().length > 0;
-            if (withVideo) {
-              setCallError('Camera unavailable — joined with microphone only.');
-            }
+            hasVideo = stream.getVideoTracks().length > 0;
           } catch {
-            // Fallback 2: try video-only if mic failed
-            if (withVideo) {
-              try {
-                stream = await navigator.mediaDevices.getUserMedia({
-                  audio: false,
-                  video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 360 } },
-                });
-                hasVideo = stream.getVideoTracks().length > 0;
-                setCallError('Microphone unavailable — joined with camera only.');
-              } catch {
-                stream = new MediaStream();
-                setCallError('No microphone/camera permission — joined in listen-only mode.');
+            // Fallback 1: try audio-only if camera failed
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+                video: false,
+              });
+              hasAudio = stream.getAudioTracks().length > 0;
+              if (withVideo) {
+                setCallError('Camera unavailable — joined with microphone only.');
               }
-            } else {
-              stream = new MediaStream();
-              setCallError('No microphone permission — joined in listen-only mode.');
+            } catch {
+              // Fallback 2: try video-only if mic failed
+              if (withVideo) {
+                try {
+                  stream = await navigator.mediaDevices.getUserMedia({
+                    audio: false,
+                    video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 360 } },
+                  });
+                  hasVideo = stream.getVideoTracks().length > 0;
+                  setCallError('Microphone unavailable — joined with camera only.');
+                } catch {
+                  stream = new MediaStream();
+                  setCallError('No microphone/camera permission — joined in listen-only mode.');
+                }
+              } else {
+                stream = new MediaStream();
+                setCallError('No microphone permission — joined in listen-only mode.');
+              }
             }
           }
         }
-      }
 
-      // Ensure AudioContext unlocks on user gesture so speaking rings & ducking work immediately
-      try {
-        if (audioCtxRef.current?.state === 'suspended') {
-          void audioCtxRef.current.resume();
+        // Ensure AudioContext unlocks on user gesture so speaking rings & ducking work immediately
+        try {
+          if (audioCtxRef.current?.state === 'suspended') {
+            void audioCtxRef.current.resume();
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
+
+        localStreamRef.current = stream;
+        audioMutedRef.current = !hasAudio;
+        videoEnabledRef.current = hasVideo;
+        screenSharingRef.current = false;
+        setLocalStream(stream);
+        setInCall(true);
+        setAudioMuted(!hasAudio);
+        setVideoEnabled(hasVideo);
+        setScreenSharing(false);
+
+        const curSelfId = selfIdRef.current;
+        if (curSelfId && hasAudio) {
+          attachAudioMonitor(curSelfId, stream);
+          localMonitorKeyRef.current = curSelfId;
+        }
+        lastBroadcastSelfIdRef.current = curSelfId;
+
+        onCallStateChangeRef.current({
+          inCall: true,
+          audioMuted: !hasAudio,
+          videoEnabled: hasVideo,
+          screenSharing: false,
+        });
+      } finally {
+        mediaPendingRef.current = false;
       }
-
-      localStreamRef.current = stream;
-      audioMutedRef.current = !hasAudio;
-      setLocalStream(stream);
-      setInCall(true);
-      setAudioMuted(!hasAudio);
-      setVideoEnabled(hasVideo);
-      setScreenSharing(false);
-
-      if (selfId && hasAudio) {
-        attachAudioMonitor(selfId, stream);
-      }
-
-      onCallStateChange({
-        inCall: true,
-        audioMuted: !hasAudio,
-        videoEnabled: hasVideo,
-        screenSharing: false,
-      });
     },
-    [selfId, attachAudioMonitor, onCallStateChange]
+    [attachAudioMonitor, refreshIceServers]
   );
 
   const retryCalls = useCallback(() => {
     setCallError(null);
-    const activePeers = members.filter((m) => m.inCall && m.id !== selfId);
-    for (const peer of activePeers) {
-      closePeer(peer.id);
-    }
-    if (selfId) {
+    void (async () => {
+      await refreshIceServers();
+      const myId = selfIdRef.current;
+      if (!myId || !inCallRef.current) return;
+      const activePeers = membersRef.current.filter((m) => m.inCall && m.id !== myId);
       for (const peer of activePeers) {
-        const entry = getOrCreatePeer(peer.id, true);
-        void negotiatePeer(peer.id, entry, true);
+        const existing = peersRef.current.get(peer.id);
+        if (
+          existing &&
+          existing.pc.signalingState !== 'closed' &&
+          existing.pc.iceConnectionState !== 'failed' &&
+          existing.pc.connectionState !== 'failed'
+        ) {
+          existing.restartAttempts = 0;
+          setPeerStatus(peer.id, 'connecting');
+          void negotiatePeer(peer.id, existing, true);
+        } else {
+          closePeer(peer.id);
+          const entry = getOrCreatePeer(peer.id, true);
+          void negotiatePeer(peer.id, entry, true);
+        }
       }
-    }
-  }, [members, selfId, closePeer, getOrCreatePeer, negotiatePeer]);
+    })();
+  }, [refreshIceServers, setPeerStatus, closePeer, getOrCreatePeer, negotiatePeer]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;
@@ -795,17 +903,24 @@ export function useWebRTC({
   );
 
   const toggleVideo = useCallback(async () => {
-    if (!inCall) return;
+    if (!inCallRef.current || mediaPendingRef.current) return;
+    mediaPendingRef.current = true;
     setCallError(null);
 
-    if (videoEnabled && !screenSharing) {
-      await replaceVideoTrackOnPeers(null);
-      setVideoEnabled(false);
-      onCallStateChange({ inCall: true, audioMuted, videoEnabled: false, screenSharing: false });
-      return;
-    }
-
     try {
+      if (videoEnabledRef.current && !screenSharingRef.current) {
+        await replaceVideoTrackOnPeers(null);
+        videoEnabledRef.current = false;
+        setVideoEnabled(false);
+        onCallStateChangeRef.current({
+          inCall: true,
+          audioMuted: audioMutedRef.current,
+          videoEnabled: false,
+          screenSharing: false,
+        });
+        return;
+      }
+
       const cam = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
@@ -816,57 +931,106 @@ export function useWebRTC({
       });
       const track = cam.getVideoTracks()[0];
       if (!track) return;
+      if (!inCallRef.current) {
+        track.stop();
+        return;
+      }
       if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         screenStreamRef.current = null;
       }
       await replaceVideoTrackOnPeers(track);
+      videoEnabledRef.current = true;
+      screenSharingRef.current = false;
       setVideoEnabled(true);
       setScreenSharing(false);
-      onCallStateChange({ inCall: true, audioMuted, videoEnabled: true, screenSharing: false });
+      onCallStateChangeRef.current({
+        inCall: true,
+        audioMuted: audioMutedRef.current,
+        videoEnabled: true,
+        screenSharing: false,
+      });
     } catch {
       setCallError('Could not access camera.');
+    } finally {
+      mediaPendingRef.current = false;
     }
-  }, [inCall, videoEnabled, screenSharing, audioMuted, replaceVideoTrackOnPeers, onCallStateChange]);
+  }, [replaceVideoTrackOnPeers]);
 
   const toggleScreenShare = useCallback(async () => {
-    if (!inCall) return;
+    if (!inCallRef.current || mediaPendingRef.current) return;
+    mediaPendingRef.current = true;
     setCallError(null);
 
-    if (screenSharing) {
-      if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach((t) => t.stop());
-        screenStreamRef.current = null;
-      }
-      await replaceVideoTrackOnPeers(null);
-      setScreenSharing(false);
-      setVideoEnabled(false);
-      onCallStateChange({ inCall: true, audioMuted, videoEnabled: false, screenSharing: false });
-      return;
-    }
-
     try {
+      if (screenSharingRef.current) {
+        if (screenStreamRef.current) {
+          screenStreamRef.current.getTracks().forEach((t) => {
+            t.onended = null;
+            t.stop();
+          });
+          screenStreamRef.current = null;
+        }
+        await replaceVideoTrackOnPeers(null);
+        screenSharingRef.current = false;
+        videoEnabledRef.current = false;
+        setScreenSharing(false);
+        setVideoEnabled(false);
+        onCallStateChangeRef.current({
+          inCall: true,
+          audioMuted: audioMutedRef.current,
+          videoEnabled: false,
+          screenSharing: false,
+        });
+        return;
+      }
+
       const display = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 30 } },
         audio: false,
       });
       const track = display.getVideoTracks()[0];
       if (!track) return;
+      if (!inCallRef.current) {
+        track.stop();
+        return;
+      }
       screenStreamRef.current = display;
       track.onended = () => {
+        screenStreamRef.current = null;
+        if (!inCallRef.current) return;
         void replaceVideoTrackOnPeers(null);
+        screenSharingRef.current = false;
+        videoEnabledRef.current = false;
         setScreenSharing(false);
         setVideoEnabled(false);
-        onCallStateChange({ inCall: true, audioMuted, videoEnabled: false, screenSharing: false });
+        onCallStateChangeRef.current({
+          inCall: true,
+          audioMuted: audioMutedRef.current,
+          videoEnabled: false,
+          screenSharing: false,
+        });
       };
       await replaceVideoTrackOnPeers(track);
+      screenSharingRef.current = true;
+      videoEnabledRef.current = true;
       setScreenSharing(true);
       setVideoEnabled(true);
-      onCallStateChange({ inCall: true, audioMuted, videoEnabled: true, screenSharing: true });
+      onCallStateChangeRef.current({
+        inCall: true,
+        audioMuted: audioMutedRef.current,
+        videoEnabled: true,
+        screenSharing: true,
+      });
     } catch {
       // User cancelled screen picker
+    } finally {
+      mediaPendingRef.current = false;
     }
-  }, [inCall, screenSharing, audioMuted, replaceVideoTrackOnPeers, onCallStateChange]);
+  }, [replaceVideoTrackOnPeers]);
 
   const someoneSpeaking = Object.entries(speakingPeers).some(
     ([peerId, speaking]) => speaking && peerId !== selfId

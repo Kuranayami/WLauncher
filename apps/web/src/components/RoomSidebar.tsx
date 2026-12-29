@@ -37,7 +37,7 @@ interface RoomSidebarProps {
   onOpenShare: () => void;
   onOpenMediaPicker: () => void;
   onRemoveQueueItem: (mediaId: string) => void;
-  onPlayNextQueue: () => void;
+  onPlayNextQueue: (expectedMediaId?: string) => void;
   onLeave: () => void;
 }
 
@@ -399,7 +399,7 @@ export const RoomSidebar = memo(function RoomSidebar({
             <div className="space-y-1.5">
               {currentRoom.queue.map((item, idx) => (
                 <div
-                  key={item.id}
+                  key={`${item.id}-${idx}`}
                   className="px-2.5 py-2 rounded-lg bg-[#0b0d14] border border-white/5 flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
@@ -423,7 +423,7 @@ export const RoomSidebar = memo(function RoomSidebar({
               {canControl && (
                 <button
                   type="button"
-                  onClick={onPlayNextQueue}
+                  onClick={() => onPlayNextQueue(currentRoom.currentMedia?.id)}
                   className="w-full py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] text-cyan-300 font-medium cursor-pointer"
                 >
                   Play Next Now

@@ -233,16 +233,22 @@ export function DiscoverHub({
     e.preventDefault();
     if (!tmdbKeyInput.trim()) return;
     setSavingKey(true);
+    setError(null);
     try {
       const res = await fetch(`${base}/api/host/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tmdbApiKey: tmdbKeyInput.trim() }),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setTmdbKeyInput('');
         void fetchPage(tab, submittedQuery, 1, false);
+      } else {
+        setError(data.error || 'Could not save TMDB API key.');
       }
+    } catch {
+      setError('Could not reach host server to save TMDB API key.');
     } finally {
       setSavingKey(false);
     }

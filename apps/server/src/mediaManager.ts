@@ -151,11 +151,12 @@ function parseVttTimestamp(ts: string): number {
 }
 
 function formatVttTimestamp(sec: number): string {
-  const clamped = Math.max(0, sec);
-  const hh = Math.floor(clamped / 3600);
-  const mm = Math.floor((clamped % 3600) / 60);
-  const ss = Math.floor(clamped % 60);
-  const ms = Math.round((clamped - Math.floor(clamped)) * 1000);
+  const totalMs = Math.max(0, Math.round(sec * 1000));
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const ss = totalSec % 60;
+  const mm = Math.floor(totalSec / 60) % 60;
+  const hh = Math.floor(totalSec / 3600);
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
@@ -531,9 +532,18 @@ export class MediaManager {
       for (const sibling of siblings) {
         const sibExt = path.extname(sibling).toLowerCase();
         if (!SUB_EXTS.has(sibExt)) continue;
-        if (sibling.toLowerCase().startsWith(title.toLowerCase())) {
-          const track = this.registerLocalSubtitle(path.join(dir, sibling));
-          subtitles.push(track);
+        const sibStem = path.basename(sibling, sibExt).toLowerCase();
+        const titleLower = title.toLowerCase();
+        if (
+          sibStem === titleLower ||
+          (sibStem.startsWith(titleLower) && /^[._\-\s\[(]/.test(sibStem.slice(titleLower.length)))
+        ) {
+          try {
+            const track = this.registerLocalSubtitle(path.join(dir, sibling));
+            subtitles.push(track);
+          } catch {
+            // ignore non-file sidecar matches
+          }
         }
       }
     } catch {
@@ -575,14 +585,22 @@ export class MediaManager {
 
   registerLocalSubtitle(filePath: string, customLabel?: string): SubtitleTrack {
     const resolved = path.resolve(filePath);
-    if (!fs.existsSync(resolved)) {
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
       throw new Error(`Subtitle file not found: ${resolved}`);
     }
     const ext = path.extname(resolved).toLowerCase();
+    if (!SUB_EXTS.has(ext)) {
+      throw new Error(`Unsupported subtitle format: ${ext}`);
+    }
     const format: 'vtt' | 'srt' | 'ass' = ext === '.vtt' ? 'vtt' : ext === '.srt' ? 'srt' : 'ass';
     const id = crypto.createHash('sha1').update(`sub:${resolved}`).digest('hex').slice(0, 12);
     const label = customLabel || path.basename(resolved);
 
+    // Cap subtitle registry to prevent unbounded memory growth
+    if (this.subtitles.size >= 120) {
+      const oldestKey = this.subtitles.keys().next().value;
+      if (oldestKey) this.subtitles.delete(oldestKey);
+    }
     this.subtitles.set(id, { id, filePath: resolved, label, format });
 
     return {
@@ -828,6 +846,7 @@ export class MediaManager {
       req.raw.on('aborted', cleanup);
       reply.raw.on('close', cleanup);
       reply.raw.on('error', cleanup);
+      ff.on('error', cleanup);
       ff.stdout.on('error', cleanup);
       return;
     }
@@ -852,11 +871,21 @@ export class MediaManager {
 
     if (range) {
       const match = range.match(/bytes=(\d*)-(\d*)/);
-      const start = match && match[1] ? parseInt(match[1], 10) : 0;
-      const end =
-        match && match[2]
-          ? Math.min(parseInt(match[2], 10), fileSize - 1)
-          : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
+      let start = 0;
+      let end = Math.min(8 * 1024 * 1024 - 1, fileSize - 1);
+      if (match) {
+        if (!match[1] && match[2]) {
+          // RFC 9110 suffix-byte-range-spec (e.g. bytes=-500 -> last 500 bytes)
+          const suffix = parseInt(match[2], 10);
+          start = Math.max(0, fileSize - suffix);
+          end = fileSize - 1;
+        } else {
+          start = match[1] ? parseInt(match[1], 10) : 0;
+          end = match[2]
+            ? Math.min(parseInt(match[2], 10), fileSize - 1)
+            : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
+        }
+      }
 
       if (start >= fileSize || end < start) {
         reply.raw.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
@@ -874,6 +903,10 @@ export class MediaManager {
       });
 
       const stream = fs.createReadStream(entry.filePath, { start, end });
+      stream.on('error', () => {
+        if (!reply.raw.writableEnded) reply.raw.end();
+      });
+      reply.raw.on('error', () => stream.destroy());
       stream.pipe(reply.raw);
       req.raw.on('close', () => stream.destroy());
     } else {
@@ -884,6 +917,10 @@ export class MediaManager {
         'Access-Control-Allow-Origin': '*',
       });
       const stream = fs.createReadStream(entry.filePath);
+      stream.on('error', () => {
+        if (!reply.raw.writableEnded) reply.raw.end();
+      });
+      reply.raw.on('error', () => stream.destroy());
       stream.pipe(reply.raw);
       req.raw.on('close', () => stream.destroy());
     }
@@ -899,7 +936,13 @@ export class MediaManager {
     const query = req.query as { format?: string; offset?: string };
     const parsedOffset = Number(query.offset ?? 0);
     const offsetSec = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.min(86400, parsedOffset) : 0;
-    const raw = fs.readFileSync(sub.filePath, 'utf-8');
+    let raw: string;
+    try {
+      raw = fs.readFileSync(sub.filePath, 'utf-8');
+    } catch {
+      reply.code(404).send({ error: 'Could not read subtitle file' });
+      return;
+    }
 
     if (query.format === 'vtt') {
       let vtt = raw;

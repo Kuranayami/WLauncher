@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   Film,
@@ -61,6 +61,13 @@ export function MediaPickerModal({
   // Upload state
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const browseSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!isLocalHost && tab === 'local') {
+      setTab('url');
+    }
+  }, [isLocalHost, tab]);
 
   useEffect(() => {
     if (!open) return;
@@ -75,12 +82,14 @@ export function MediaPickerModal({
 
   const loadDir = async (dir?: string) => {
     if (!isLocalHost) return;
+    const seq = ++browseSeqRef.current;
     setLoading(true);
     setBrowseError(null);
     try {
       const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
       const res = await fetch(`${base}/api/host/browse${qs}`);
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (seq !== browseSeqRef.current) return;
       if (!res.ok) {
         setBrowseError(data.error || 'Could not browse directory.');
       } else {
@@ -90,9 +99,13 @@ export function MediaPickerModal({
         setEntries(data.entries);
       }
     } catch {
-      setBrowseError('Failed to connect to local media browser.');
+      if (seq === browseSeqRef.current) {
+        setBrowseError('Failed to connect to local media browser.');
+      }
     } finally {
-      setLoading(false);
+      if (seq === browseSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -308,11 +321,12 @@ export function MediaPickerModal({
                     >
                       <button
                         type="button"
+                        disabled={loading}
                         onClick={() => {
                           if (entry.isDirectory) void loadDir(entry.path);
                           else if (entry.kind === 'video') void registerAndDispatch(entry.path, 'play');
                         }}
-                        className="flex items-center gap-2.5 min-w-0 text-left flex-1 cursor-pointer"
+                        className="flex items-center gap-2.5 min-w-0 text-left flex-1 cursor-pointer disabled:opacity-50"
                       >
                         {entry.isDirectory ? (
                           <Folder className="w-4 h-4 text-amber-400 shrink-0" />
@@ -335,16 +349,18 @@ export function MediaPickerModal({
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
+                            disabled={loading}
                             onClick={() => void registerAndDispatch(entry.path, 'play')}
-                            className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                            className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
                           >
                             <Play className="w-3 h-3 fill-current" />
                             Play
                           </button>
                           <button
                             type="button"
+                            disabled={loading}
                             onClick={() => void registerAndDispatch(entry.path, 'queue')}
-                            className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 cursor-pointer"
+                            className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 disabled:opacity-50 text-slate-300 cursor-pointer"
                             title="Add to Queue"
                           >
                             <ListPlus className="w-3.5 h-3.5" />
@@ -474,6 +490,7 @@ export function MediaPickerModal({
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (file) void handleUpload(file, 'play');
+                    e.currentTarget.value = '';
                   }}
                 />
               </label>

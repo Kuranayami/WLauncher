@@ -86,9 +86,10 @@ export const ChatPanel = memo(function ChatPanel({
   const [includeTimestamp, setIncludeTimestamp] = useState(true);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
+  const lastMessageId = messages[messages.length - 1]?.id;
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+  }, [lastMessageId]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

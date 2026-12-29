@@ -61,7 +61,10 @@ export function parseHostInviteInput(raw: string): { serverUrl: string; roomId?:
   const trimmed = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   if (!trimmed) return { serverUrl: '' };
   try {
-    const isPrivateHost = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(trimmed);
+    const isPrivateHost =
+      /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/i.test(
+        trimmed
+      );
     const normalized = /^https?:\/\//i.test(trimmed)
       ? trimmed
       : `${isPrivateHost ? 'http' : 'https'}://${trimmed}`;

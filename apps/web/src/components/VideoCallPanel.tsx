@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -74,14 +74,20 @@ const PeerTile = memo(function PeerTile({
   const hasVideoTrack = Boolean(
     stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
   );
+  const hasUnmutedVideoTrack = Boolean(
+    stream && stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled && !t.muted)
+  );
   const [hasDecodedFrame, setHasDecodedFrame] = useState(false);
 
+  // Reset decoded frame flag when remote peer turns off camera so frozen last frame doesn't linger
+  useEffect(() => {
+    if (!hasVideoTrack || (!isSelf && !member.videoEnabled && !hasUnmutedVideoTrack)) {
+      setHasDecodedFrame(false);
+    }
+  }, [hasVideoTrack, isSelf, member.videoEnabled, hasUnmutedVideoTrack]);
+
   const hasLiveVideo = Boolean(
-    hasVideoTrack &&
-      (isSelf ||
-        member.videoEnabled ||
-        hasDecodedFrame ||
-        stream!.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled && !t.muted))
+    hasVideoTrack && (isSelf || member.videoEnabled || (hasDecodedFrame && hasUnmutedVideoTrack))
   );
 
   useEffect(() => {
@@ -264,6 +270,7 @@ export const VideoCallPanel = memo(function VideoCallPanel({
   const [stripCollapsed, setStripCollapsed] = useState(false);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [audioUnlockSeq, setAudioUnlockSeq] = useState(0);
+  const handleAudioBlocked = useCallback(() => setAudioBlocked(true), []);
   const hasFailedPeer = Object.values(peerStates).some((s) => s === 'failed');
 
   return (
@@ -460,7 +467,7 @@ export const VideoCallPanel = memo(function VideoCallPanel({
                 compact={mode === 'strip'}
                 connectionState={isSelf ? undefined : peerStates[member.id]}
                 audioUnlockSeq={audioUnlockSeq}
-                onAudioBlocked={() => setAudioBlocked(true)}
+                onAudioBlocked={handleAudioBlocked}
               />
             );
           })}

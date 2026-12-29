@@ -38,6 +38,18 @@ export function useRoom(serverUrl: string) {
   const roomRef = useRef<RoomState | null>(null);
   roomRef.current = room;
   const lastJoinedRef = useRef<{ roomId: string; profile: UserProfile; passcode?: string } | null>(null);
+  const bannerTimerRef = useRef<number | null>(null);
+
+  const showErrorBanner = useCallback((msg: string) => {
+    setErrorBanner(msg);
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+    }
+    bannerTimerRef.current = window.setTimeout(() => {
+      bannerTimerRef.current = null;
+      setErrorBanner((cur) => (cur === msg ? null : cur));
+    }, 4500);
+  }, []);
 
   const syncClock = useCallback((sock: TypedSocket) => {
     const sent = Date.now();
@@ -49,17 +61,27 @@ export function useRoom(serverUrl: string) {
   }, []);
 
   useEffect(() => {
+    // Reset stale state whenever switching host servers
+    setConnected(false);
+    setConnectionError(null);
+    setSelfId(null);
+    setServerInfo(null);
+    setRooms([]);
+    setRoom(null);
+    setClockOffsetMs(0);
+    lastJoinedRef.current = null;
+
+    const infoCtrl = new AbortController();
     const base = getApiBaseUrl(serverUrl);
-    fetch(`${base}/api/info`)
+    fetch(`${base}/api/info`, { signal: infoCtrl.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: ServerInfo | null) => {
-        if (data) setServerInfo(data);
+        if (!infoCtrl.signal.aborted && data) setServerInfo(data);
       })
       .catch(() => {
-        setServerInfo(null);
+        if (!infoCtrl.signal.aborted) setServerInfo(null);
       });
 
-    setConnectionError(null);
     const sock = createWLauncherSocket(serverUrl);
     socketRef.current = sock;
     setSocket(sock);
@@ -89,8 +111,12 @@ export function useRoom(serverUrl: string) {
               setSelfId(res.selfId ?? sock.id ?? null);
               setRoom(res.room);
               if (res.serverTimeMs) {
-                setClockOffsetMs(res.serverTimeMs - Date.now());
+                setClockOffsetMs((prev) => (prev === 0 ? res.serverTimeMs! - Date.now() : prev));
               }
+            } else {
+              lastJoinedRef.current = null;
+              setRoom(null);
+              showErrorBanner(res.error || 'Could not rejoin room after reconnecting.');
             }
           }
         );
@@ -113,8 +139,7 @@ export function useRoom(serverUrl: string) {
         lastJoinedRef.current = null;
       }
       setRoom((prev) => (prev && prev.id === roomId ? null : prev));
-      setErrorBanner('The room was deleted by the host.');
-      setTimeout(() => setErrorBanner(null), 4500);
+      showErrorBanner('The room was deleted by the host.');
     });
 
     sock.on('room:state', (nextRoom, serverTimeMs) => {
@@ -155,8 +180,7 @@ export function useRoom(serverUrl: string) {
     });
 
     sock.on('room:error', (msg) => {
-      setErrorBanner(msg);
-      setTimeout(() => setErrorBanner((cur) => (cur === msg ? null : cur)), 4500);
+      showErrorBanner(msg);
     });
 
     const clockInterval = setInterval(() => {
@@ -164,18 +188,35 @@ export function useRoom(serverUrl: string) {
     }, 20000);
 
     return () => {
+      infoCtrl.abort();
       clearInterval(clockInterval);
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current);
+        bannerTimerRef.current = null;
+      }
       sock.disconnect();
       socketRef.current = null;
     };
-  }, [serverUrl, syncClock]);
+  }, [serverUrl, syncClock, showErrorBanner]);
 
   const createRoom = useCallback(
     (name: string, description?: string, passcode?: string): Promise<{ ok: boolean; room?: RoomSummary; error?: string }> => {
       return new Promise((resolve) => {
         const sock = socketRef.current;
-        if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
-        sock.emit('room:create', { name, description, passcode }, (res) => resolve(res));
+        if (!sock || !sock.connected) return resolve({ ok: false, error: 'Not connected to server.' });
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve({ ok: false, error: 'Server timed out while creating room.' });
+          }
+        }, 10000);
+        sock.emit('room:create', { name, description, passcode }, (res) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(res);
+        });
       });
     },
     []
@@ -185,8 +226,20 @@ export function useRoom(serverUrl: string) {
     (roomId: string): Promise<{ ok: boolean; error?: string }> => {
       return new Promise((resolve) => {
         const sock = socketRef.current;
-        if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
-        sock.emit('room:delete', roomId, (res) => resolve(res));
+        if (!sock || !sock.connected) return resolve({ ok: false, error: 'Not connected to server.' });
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve({ ok: false, error: 'Server timed out while deleting room.' });
+          }
+        }, 10000);
+        sock.emit('room:delete', roomId, (res) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(res);
+        });
       });
     },
     []
@@ -198,7 +251,14 @@ export function useRoom(serverUrl: string) {
     ): Promise<{ ok: boolean; error?: string; name?: string; avatarColor?: string; avatarUrl?: string }> => {
       return new Promise((resolve) => {
         const sock = socketRef.current;
-        if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
+        if (!sock || !sock.connected) return resolve({ ok: false, error: 'Not connected to server.' });
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve({ ok: false, error: 'Server timed out while updating profile.' });
+          }
+        }, 10000);
         sock.emit(
           'profile:update',
           {
@@ -207,6 +267,9 @@ export function useRoom(serverUrl: string) {
             avatarUrl: profile.avatarUrl ?? null,
           },
           (res) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
             if (res.ok && lastJoinedRef.current) {
               lastJoinedRef.current = {
                 ...lastJoinedRef.current,
@@ -229,7 +292,14 @@ export function useRoom(serverUrl: string) {
     (roomId: string, profile: UserProfile, passcode?: string): Promise<{ ok: boolean; error?: string }> => {
       return new Promise((resolve) => {
         const sock = socketRef.current;
-        if (!sock) return resolve({ ok: false, error: 'Not connected to server.' });
+        if (!sock || !sock.connected) return resolve({ ok: false, error: 'Not connected to server.' });
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve({ ok: false, error: 'Connection timed out while joining room.' });
+          }
+        }, 10000);
         sock.emit(
           'room:join',
           {
@@ -240,12 +310,15 @@ export function useRoom(serverUrl: string) {
             passcode,
           },
           (res) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
             if (res.ok && res.room) {
               lastJoinedRef.current = { roomId, profile, passcode };
               setSelfId(res.selfId ?? sock.id ?? null);
               setRoom(res.room);
               if (res.serverTimeMs) {
-                setClockOffsetMs(res.serverTimeMs - Date.now());
+                setClockOffsetMs((prev) => (prev === 0 ? res.serverTimeMs! - Date.now() : prev));
               }
               resolve({ ok: true });
             } else {
@@ -261,107 +334,95 @@ export function useRoom(serverUrl: string) {
   const leaveRoom = useCallback(() => {
     lastJoinedRef.current = null;
     const sock = socketRef.current;
-    if (sock && room) {
-      sock.emit('room:leave', room.id);
+    const currentRoom = roomRef.current;
+    if (sock && currentRoom) {
+      sock.emit('room:leave', currentRoom.id);
     }
     setRoom(null);
-  }, [room]);
+  }, []);
 
-  const sendPlaybackCommand = useCallback(
-    (cmd: Omit<PlaybackCommand, 'roomId'>) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('playback:command', { ...cmd, roomId: room.id });
-    },
-    [room]
-  );
+  const sendPlaybackCommand = useCallback((cmd: Omit<PlaybackCommand, 'roomId'>) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('playback:command', { ...cmd, roomId: currentRoom.id });
+  }, []);
 
   const setBuffering = useCallback(
     (isBuffering: boolean, bufferProgress?: number, readyToPlay?: boolean) => {
       const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('playback:buffering', { roomId: room.id, isBuffering, bufferProgress, readyToPlay });
+      const currentRoom = roomRef.current;
+      if (!sock || !currentRoom) return;
+      sock.emit('playback:buffering', { roomId: currentRoom.id, isBuffering, bufferProgress, readyToPlay });
     },
-    [room]
+    []
   );
 
-  const setMedia = useCallback(
-    (media: MediaItem) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('media:set', { roomId: room.id, media });
-    },
-    [room]
-  );
-
-  const addToQueue = useCallback(
-    (media: MediaItem) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('media:queue:add', { roomId: room.id, media });
-    },
-    [room]
-  );
-
-  const removeFromQueue = useCallback(
-    (mediaId: string) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('media:queue:remove', { roomId: room.id, mediaId });
-    },
-    [room]
-  );
-
-  const playNextInQueue = useCallback(() => {
+  const setMedia = useCallback((media: MediaItem) => {
     const sock = socketRef.current;
-    if (!sock || !room) return;
-    sock.emit('media:queue:next', { roomId: room.id });
-  }, [room]);
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('media:set', { roomId: currentRoom.id, media });
+  }, []);
 
-  const addSubtitle = useCallback(
-    (subtitle: SubtitleTrack) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('media:subtitle:add', { roomId: room.id, subtitle });
-    },
-    [room]
-  );
+  const addToQueue = useCallback((media: MediaItem) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('media:queue:add', { roomId: currentRoom.id, media });
+  }, []);
 
-  const sendChat = useCallback(
-    (text: string, videoTimeSec?: number) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('chat:send', { roomId: room.id, text, videoTimeSec });
-    },
-    [room]
-  );
+  const removeFromQueue = useCallback((mediaId: string) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('media:queue:remove', { roomId: currentRoom.id, mediaId });
+  }, []);
 
-  const sendReaction = useCallback(
-    (emoji: string) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('reaction:send', { roomId: room.id, emoji });
-    },
-    [room]
-  );
+  const playNextInQueue = useCallback((expectedMediaId?: string) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('media:queue:next', { roomId: currentRoom.id, expectedMediaId });
+  }, []);
+
+  const addSubtitle = useCallback((subtitle: SubtitleTrack) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('media:subtitle:add', { roomId: currentRoom.id, subtitle });
+  }, []);
+
+  const sendChat = useCallback((text: string, videoTimeSec?: number) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('chat:send', { roomId: currentRoom.id, text, videoTimeSec });
+  }, []);
+
+  const sendReaction = useCallback((emoji: string) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('reaction:send', { roomId: currentRoom.id, emoji });
+  }, []);
 
   const updateRoomSettings = useCallback(
     (patch: { hostOnlyControl?: boolean; waitForBuffering?: boolean; passcode?: string | null }) => {
       const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('room:settings', { roomId: room.id, ...patch });
+      const currentRoom = roomRef.current;
+      if (!sock || !currentRoom) return;
+      sock.emit('room:settings', { roomId: currentRoom.id, ...patch });
     },
-    [room]
+    []
   );
 
-  const broadcastCallState = useCallback(
-    (state: Omit<CallStateUpdate, 'roomId'>) => {
-      const sock = socketRef.current;
-      if (!sock || !room) return;
-      sock.emit('call:state', { roomId: room.id, ...state });
-    },
-    [room]
-  );
+  const broadcastCallState = useCallback((state: Omit<CallStateUpdate, 'roomId'>) => {
+    const sock = socketRef.current;
+    const currentRoom = roomRef.current;
+    if (!sock || !currentRoom) return;
+    sock.emit('call:state', { roomId: currentRoom.id, ...state });
+  }, []);
 
   const selfMember = room?.members.find((m) => m.id === selfId) ?? null;
 

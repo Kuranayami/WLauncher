@@ -294,7 +294,7 @@ export class TorrentManager {
   }
 
   private mapTorrent(torrent: WebTorrentTorrent): TorrentInfo {
-    const files: TorrentFileInfo[] = torrent.files.map((f, index) => ({
+    const files: TorrentFileInfo[] = (torrent.files || []).map((f, index) => ({
       index,
       name: f.name,
       path: f.path,
@@ -305,10 +305,11 @@ export class TorrentManager {
       isSubtitle: isSubtitleName(f.name),
     }));
 
+    const hash = torrent.infoHash || '';
     return {
-      infoHash: torrent.infoHash,
-      name: torrent.name || `Fetching metadata (${torrent.infoHash.slice(0, 8)})...`,
-      magnetURI: torrent.magnetURI,
+      infoHash: hash,
+      name: torrent.name || `Fetching metadata (${hash.slice(0, 8) || 'pending'})...`,
+      magnetURI: torrent.magnetURI || '',
       progress: Number.isFinite(torrent.progress) ? Number(torrent.progress.toFixed(4)) : 0,
       downloadSpeed: torrent.downloadSpeed || 0,
       uploadSpeed: torrent.uploadSpeed || 0,
@@ -331,61 +332,66 @@ export class TorrentManager {
       const clean = source.trim();
       if (!clean) throw new Error('Magnet link or torrent URL is required.');
 
-      // Resolve remote http(s) .torrent URLs or Jackett/Prowlarr 302 -> magnet: redirects cleanly
+      // Resolve remote http(s) .torrent URLs or multi-hop Jackett/Prowlarr 302 -> magnet: redirects cleanly
       if (/^https?:\/\//i.test(clean)) {
-        const res = await fetch(clean, {
-          redirect: 'manual',
-          headers: { 'User-Agent': 'WLauncher/0.2' },
-          signal: AbortSignal.timeout(15000),
-        });
-        const location = res.headers.get('location');
-        if (location && location.startsWith('magnet:')) {
-          source = location;
-        } else if (location && /^https?:\/\//i.test(location)) {
-          const followed = await fetch(location, {
+        let currentUrl = clean;
+        let resolved: string | Buffer | null = null;
+        for (let hop = 0; hop < 5; hop++) {
+          const res = await fetch(currentUrl, {
+            redirect: 'manual',
             headers: { 'User-Agent': 'WLauncher/0.2' },
             signal: AbortSignal.timeout(15000),
           });
-          if (!followed.ok) throw new Error(`Failed to download .torrent (HTTP ${followed.status})`);
-          source = Buffer.from(await followed.arrayBuffer());
-        } else if (res.ok) {
-          source = Buffer.from(await res.arrayBuffer());
-        } else {
-          throw new Error(`Failed to fetch torrent URL (HTTP ${res.status})`);
+          const location = res.headers.get('location');
+          if (location && res.status >= 300 && res.status < 400) {
+            if (location.startsWith('magnet:')) {
+              resolved = location;
+              break;
+            }
+            currentUrl = new URL(location, currentUrl).toString();
+            continue;
+          }
+          if (!res.ok) {
+            throw new Error(`Failed to fetch torrent URL (HTTP ${res.status})`);
+          }
+          resolved = Buffer.from(await res.arrayBuffer());
+          break;
         }
+        if (!resolved) throw new Error('Too many redirects while fetching torrent URL.');
+        source = resolved;
       } else {
         source = clean;
       }
 
       if (typeof source === 'string') {
         source = boostMagnetTrackers(source);
-        const btihMatch = source.match(/btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
-        if (btihMatch) {
-          const existing = await this.client.get(btihMatch[1].toLowerCase());
-          if (existing) {
-            this.pauseCompletedTorrentSeeding(existing);
-            return this.mapTorrent(existing);
-          }
-        }
       }
+    }
+
+    // Deduplicate BOTH magnet strings AND .torrent Buffers via WebTorrent's native client.get()!
+    try {
+      const existing = await this.client.get(source as unknown as string);
+      if (existing) {
+        this.pauseCompletedTorrentSeeding(existing);
+        return this.mapTorrent(existing);
+      }
+    } catch {
+      // ignore parse errors here; client.add will surface cleanly
     }
 
     return new Promise<TorrentInfo>((resolve, reject) => {
       let settled = false;
-      const timeout = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          // Return torrent even if metadata is still fetching so UI can poll progress
-          const latest = this.client.torrents[this.client.torrents.length - 1];
-          if (latest) resolve(this.mapTorrent(latest));
-          else reject(new Error('Timed out waiting for torrent peers/metadata.'));
-        }
-      }, 10000);
-
       const torrent = this.client.add(source, { path: this.downloadDir });
       (torrent as unknown as { once?: (ev: string, fn: () => void) => void }).once?.('done', () => {
         this.pauseCompletedTorrentSeeding(torrent);
       });
+
+      const timeout = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(this.mapTorrent(torrent));
+        }
+      }, 10000);
 
       const onError = (err: string | Error) => {
         if (!settled) {
@@ -430,7 +436,15 @@ export class TorrentManager {
   }
 
   async removeTorrent(infoHash: string, deleteFiles = false): Promise<boolean> {
-    this.killFfmpegForHash(infoHash);
+    const hashLower = infoHash.toLowerCase();
+    this.killFfmpegForHash(hashLower);
+    const prefix = `${hashLower}:`;
+    for (const k of Array.from(this.metaCache.keys())) {
+      if (k.startsWith(prefix)) this.metaCache.delete(k);
+    }
+    for (const k of Array.from(this.embeddedSubCache.keys())) {
+      if (k.startsWith(prefix)) this.embeddedSubCache.delete(k);
+    }
     const torrent = await this.client.get(infoHash);
     if (!torrent) return false;
     return new Promise((resolve) => {
@@ -849,6 +863,7 @@ export class TorrentManager {
       req.raw.on('aborted', cleanup);
       reply.raw.on('close', cleanup);
       reply.raw.on('error', cleanup);
+      ff.on('error', cleanup);
       ff.stdout.on('error', cleanup);
       ff.on('exit', () => {
         set?.delete(ff);
@@ -874,13 +889,22 @@ export class TorrentManager {
 
     if (range) {
       const match = range.match(/bytes=(\d*)-(\d*)/);
-      const start = match && match[1] ? parseInt(match[1], 10) : 0;
-      const end =
-        match && match[2]
-          ? Math.min(parseInt(match[2], 10), fileSize - 1)
-          : isRaw
-            ? fileSize - 1
-            : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
+      let start = 0;
+      let end = isRaw ? fileSize - 1 : Math.min(8 * 1024 * 1024 - 1, fileSize - 1);
+      if (match) {
+        if (!match[1] && match[2]) {
+          const suffix = parseInt(match[2], 10);
+          start = Math.max(0, fileSize - suffix);
+          end = fileSize - 1;
+        } else {
+          start = match[1] ? parseInt(match[1], 10) : 0;
+          end = match[2]
+            ? Math.min(parseInt(match[2], 10), fileSize - 1)
+            : isRaw
+              ? fileSize - 1
+              : Math.min(start + 8 * 1024 * 1024 - 1, fileSize - 1);
+        }
+      }
 
       if (start >= fileSize || end < start) {
         reply.raw.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
@@ -897,23 +921,28 @@ export class TorrentManager {
         'Access-Control-Allow-Origin': '*',
       });
 
-      // Keep a sliding 32 MB sequential critical lookahead right ahead of the read cursor
-      // so WebTorrent focuses 100% of peer bandwidth on what's playing next instead of random pieces!
-      this.prioritizeWindow(torrent, file, start, 32 * 1024 * 1024);
+      this.prioritizeWindow(torrent, file, start, 48 * 1024 * 1024);
       let cursorByte = start;
       let lastPrioritizedByte = start;
-      const stream = file.createReadStream({ start, end });
+      let stream: ReturnType<TorrentFile['createReadStream']>;
+      try {
+        stream = file.createReadStream({ start, end });
+      } catch {
+        if (!reply.raw.writableEnded) reply.raw.end();
+        return;
+      }
       stream.on('data', (chunk: Buffer) => {
         cursorByte += chunk.length;
         if (cursorByte - lastPrioritizedByte >= 4 * 1024 * 1024) {
           lastPrioritizedByte = cursorByte;
-          this.prioritizeWindow(torrent, file, cursorByte, 32 * 1024 * 1024);
+          this.prioritizeWindow(torrent, file, cursorByte, 48 * 1024 * 1024);
         }
       });
-      stream.pipe(reply.raw);
       stream.on('error', () => {
         if (!reply.raw.writableEnded) reply.raw.end();
       });
+      reply.raw.on('error', () => stream.destroy());
+      stream.pipe(reply.raw);
       req.raw.on('close', () => stream.destroy());
     } else {
       reply.raw.writeHead(200, {
@@ -922,21 +951,28 @@ export class TorrentManager {
         'Content-Type': mimeType,
         'Access-Control-Allow-Origin': '*',
       });
-      this.prioritizeWindow(torrent, file, 0, 32 * 1024 * 1024);
+      this.prioritizeWindow(torrent, file, 0, 48 * 1024 * 1024);
       let cursorByte = 0;
       let lastPrioritizedByte = 0;
-      const stream = file.createReadStream();
+      let stream: ReturnType<TorrentFile['createReadStream']>;
+      try {
+        stream = file.createReadStream();
+      } catch {
+        if (!reply.raw.writableEnded) reply.raw.end();
+        return;
+      }
       stream.on('data', (chunk: Buffer) => {
         cursorByte += chunk.length;
         if (cursorByte - lastPrioritizedByte >= 4 * 1024 * 1024) {
           lastPrioritizedByte = cursorByte;
-          this.prioritizeWindow(torrent, file, cursorByte, 32 * 1024 * 1024);
+          this.prioritizeWindow(torrent, file, cursorByte, 48 * 1024 * 1024);
         }
       });
-      stream.pipe(reply.raw);
       stream.on('error', () => {
         if (!reply.raw.writableEnded) reply.raw.end();
       });
+      reply.raw.on('error', () => stream.destroy());
+      stream.pipe(reply.raw);
       req.raw.on('close', () => stream.destroy());
     }
   }
@@ -1017,12 +1053,44 @@ export class TorrentManager {
       reply.code(404).send({ error: 'Subtitle file not found' });
       return;
     }
-
-    const chunks: Buffer[] = [];
-    const stream = file.createReadStream();
-    for await (const chunk of stream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    // Security & OOM guard: ONLY allow real subtitle files <= 5 MB!
+    if (!isSubtitleName(file.name)) {
+      reply.code(400).send({ error: 'Requested torrent file is not a subtitle file.' });
+      return;
     }
+    const MAX_SUB_BYTES = 5 * 1024 * 1024;
+    if (file.length > MAX_SUB_BYTES) {
+      reply.code(413).send({ error: 'Subtitle file exceeds 5 MB limit.' });
+      return;
+    }
+
+    file.select();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const stream = file.createReadStream();
+    const onClose = () => stream.destroy();
+    req.raw.on('close', onClose);
+    const readTimeout = setTimeout(() => stream.destroy(new Error('Subtitle read timed out')), 15_000);
+
+    try {
+      for await (const chunk of stream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_SUB_BYTES) {
+          stream.destroy();
+          reply.code(413).send({ error: 'Subtitle file exceeds 5 MB limit.' });
+          return;
+        }
+        chunks.push(buf);
+      }
+    } catch {
+      if (!reply.sent) reply.code(504).send({ error: 'Timed out loading subtitle from torrent peers.' });
+      return;
+    } finally {
+      clearTimeout(readTimeout);
+      req.raw.off('close', onClose);
+    }
+
     const raw = Buffer.concat(chunks).toString('utf-8');
     const ext = path.extname(file.name).toLowerCase();
     const query = req.query as { format?: string; offset?: string };

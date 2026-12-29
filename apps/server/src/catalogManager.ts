@@ -673,8 +673,10 @@ export class CatalogManager {
             body: JSON.stringify({ query: `query { ${aliasFields} }` }),
             signal: AbortSignal.timeout(12000),
           });
+          if (!res.ok) throw new Error(`AniList HTTP ${res.status}`);
           const json = (await res.json()) as { data?: Record<string, { media?: any[] }> };
-          const dataObj = json.data ?? {};
+          if (!json?.data) throw new Error('AniList returned empty data');
+          const dataObj = json.data;
 
           for (let idx = 0; idx < rankedTitles.length; idx++) {
             const entry = rankedTitles[idx];

@@ -184,11 +184,9 @@ export class RoomManager {
     }
 
     const memberInTarget = room.members.get(socketId);
-    const currentRoomId = this.socketToRoom.get(socketId);
-    const memberInCurrent = currentRoomId ? this.rooms.get(currentRoomId)?.members.get(socketId) : undefined;
     const isCreator = Boolean(room.createdBySocketId && room.createdBySocketId === socketId);
 
-    if (!isLocalHostClient && !memberInTarget?.isHost && !memberInCurrent?.isHost && !isCreator) {
+    if (!isLocalHostClient && !memberInTarget?.isHost && !isCreator) {
       return { ok: false, error: 'Only a room host can delete rooms.' };
     }
 
@@ -334,20 +332,22 @@ export class RoomManager {
       leftRoomId = prevRoomId;
     }
 
-    const hasExistingHost = Array.from(room.members.values()).some((m) => m.isHost);
-    const isHost = isLocalHostClient || !hasExistingHost;
+    const prevMemberInSameRoom = prevRoomId === roomId ? room.members.get(socketId) : undefined;
+    const hasOtherHost = Array.from(room.members.values()).some((m) => m.id !== socketId && m.isHost);
+    const isHost = isLocalHostClient || Boolean(prevMemberInSameRoom?.isHost) || !hasOtherHost;
+    const safeColor = avatarColor && /^#[0-9a-fA-F]{6}$/.test(avatarColor) ? avatarColor : randomColor();
 
     const member: RoomMember = {
       id: socketId,
       name: cleanName,
-      avatarColor: avatarColor || randomColor(),
+      avatarColor: safeColor,
       avatarUrl: sanitizeAvatarUrl(avatarUrl),
       isHost,
-      joinedAt: Date.now(),
-      inCall: false,
-      audioMuted: false,
-      videoEnabled: false,
-      screenSharing: false,
+      joinedAt: prevMemberInSameRoom?.joinedAt ?? Date.now(),
+      inCall: prevMemberInSameRoom?.inCall ?? false,
+      audioMuted: prevMemberInSameRoom?.audioMuted ?? false,
+      videoEnabled: prevMemberInSameRoom?.videoEnabled ?? false,
+      screenSharing: prevMemberInSameRoom?.screenSharing ?? false,
       isBuffering: false,
     };
 
@@ -371,6 +371,7 @@ export class RoomManager {
   leaveRoom(socketId: string): {
     roomId?: string;
     members?: RoomMember[];
+    playback?: PlaybackState;
     systemMessage?: ChatMessage;
     wasInCall?: boolean;
   } {
@@ -394,8 +395,10 @@ export class RoomManager {
       }
     }
 
-    // Pause if room is now empty
+    let playback: PlaybackState | undefined;
+    // Pause if room is now empty; or auto-resume if the departing member was the last buffering viewer!
     if (room.members.size === 0 && room.playback.status === 'playing') {
+      room.pausedForBuffering = false;
       room.playback = {
         ...room.playback,
         status: 'paused',
@@ -403,6 +406,23 @@ export class RoomManager {
         updatedAtMs: Date.now(),
         updatedBy: 'system',
       };
+      playback = room.playback;
+    } else if (
+      room.waitForBuffering &&
+      room.pausedForBuffering &&
+      room.playback.status === 'paused' &&
+      room.members.size > 0 &&
+      !Array.from(room.members.values()).some((m) => m.isBuffering)
+    ) {
+      room.pausedForBuffering = false;
+      room.lastAutoResumeAtMs = Date.now();
+      room.playback = {
+        ...room.playback,
+        status: 'playing',
+        updatedAtMs: Date.now(),
+        updatedBy: 'auto-resume',
+      };
+      playback = room.playback;
     }
 
     const systemMessage = this.pushMessage(room, {
@@ -419,6 +439,7 @@ export class RoomManager {
     return {
       roomId,
       members: Array.from(room.members.values()),
+      playback,
       systemMessage,
       wasInCall: leaving.inCall,
     };
@@ -573,6 +594,7 @@ export class RoomManager {
     currentMedia?: MediaItem | null;
     queue?: MediaItem[];
     playback?: PlaybackState;
+    members?: RoomMember[];
     systemMessage?: ChatMessage;
     error?: string;
   } {
@@ -591,6 +613,7 @@ export class RoomManager {
     };
 
     room.currentMedia = normalized;
+    room.pausedForBuffering = false;
     for (const m of room.members.values()) {
       m.bufferProgress = undefined;
       m.readyToPlay = false;
@@ -620,6 +643,7 @@ export class RoomManager {
       currentMedia: room.currentMedia,
       queue: room.queue,
       playback: room.playback,
+      members: Array.from(room.members.values()),
       systemMessage,
     };
   }
@@ -628,11 +652,17 @@ export class RoomManager {
     socketId: string,
     roomId: string,
     media: MediaItem
-  ): { currentMedia?: MediaItem | null; queue?: MediaItem[]; playback?: PlaybackState; error?: string } {
+  ): { currentMedia?: MediaItem | null; queue?: MediaItem[]; playback?: PlaybackState; members?: RoomMember[]; error?: string } {
     const room = this.rooms.get(roomId);
     if (!room) return { error: 'Room not found.' };
+    if (!this.canControl(room, socketId)) {
+      return { error: 'Only the host can modify the queue while host-only mode is enabled.' };
+    }
     const member = room.members.get(socketId);
     if (!member) return { error: 'Not in room.' };
+    if (room.queue.length >= 100) {
+      return { error: 'Queue is full (max 100 items).' };
+    }
 
     const normalized: MediaItem = {
       ...media,
@@ -644,6 +674,12 @@ export class RoomManager {
 
     if (!room.currentMedia) {
       room.currentMedia = normalized;
+      room.pausedForBuffering = false;
+      for (const m of room.members.values()) {
+        m.bufferProgress = undefined;
+        m.readyToPlay = false;
+        m.isBuffering = false;
+      }
       room.playback = {
         mediaId: normalized.id,
         status: 'paused',
@@ -652,7 +688,18 @@ export class RoomManager {
         updatedAtMs: Date.now(),
         updatedBy: member.name,
       };
-      return { currentMedia: room.currentMedia, queue: room.queue, playback: room.playback };
+      return {
+        currentMedia: room.currentMedia,
+        queue: room.queue,
+        playback: room.playback,
+        members: Array.from(room.members.values()),
+      };
+    }
+
+    // Give duplicate queued items a unique suffix ID so removing one doesn't delete all copies
+    const existingIds = new Set(room.queue.map((q) => q.id));
+    if (existingIds.has(normalized.id)) {
+      normalized.id = `${normalized.id}#${crypto.randomBytes(2).toString('hex')}`;
     }
 
     room.queue.push(normalized);
@@ -672,19 +719,31 @@ export class RoomManager {
 
   playNextInQueue(
     socketId: string,
-    roomId: string
+    roomId: string,
+    expectedMediaId?: string
   ): {
     currentMedia?: MediaItem | null;
     queue?: MediaItem[];
     playback?: PlaybackState;
+    members?: RoomMember[];
     systemMessage?: ChatMessage;
   } {
     const room = this.rooms.get(roomId);
     if (!room || !this.canControl(room, socketId)) return {};
+    // Guard against multi-client onEnded double/triple skipping the queue!
+    if (expectedMediaId && room.currentMedia && room.currentMedia.id !== expectedMediaId) {
+      return {};
+    }
     const next = room.queue.shift() ?? null;
     const member = room.members.get(socketId)!;
 
     room.currentMedia = next;
+    room.pausedForBuffering = false;
+    for (const m of room.members.values()) {
+      m.bufferProgress = undefined;
+      m.readyToPlay = false;
+      m.isBuffering = false;
+    }
     room.playback = {
       mediaId: next?.id ?? null,
       status: next ? 'playing' : 'paused',
@@ -711,6 +770,7 @@ export class RoomManager {
       currentMedia: room.currentMedia,
       queue: room.queue,
       playback: room.playback,
+      members: Array.from(room.members.values()),
       systemMessage,
     };
   }
@@ -721,7 +781,8 @@ export class RoomManager {
     subtitle: SubtitleTrack
   ): { currentMedia?: MediaItem | null; queue?: MediaItem[] } {
     const room = this.rooms.get(roomId);
-    if (!room || !room.currentMedia || !room.members.has(socketId)) return {};
+    if (!room || !room.currentMedia || !this.canControl(room, socketId)) return {};
+    if (room.currentMedia.subtitles.length >= 30) return {};
     room.currentMedia = {
       ...room.currentMedia,
       subtitles: [...room.currentMedia.subtitles.filter((s) => s.id !== subtitle.id), subtitle],

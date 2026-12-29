@@ -24,6 +24,7 @@ import type { RoomSummary, ServerInfo } from '@wlauncher/shared';
 import type { UserProfile } from '../hooks/useRoom';
 import { useAppUpdater } from '../hooks/useAppUpdater';
 import { getRecentHostUrls, isCapacitorNative, parseHostInviteInput } from '../lib/socket';
+import { isTauriDesktop } from './DesktopTitlebar';
 import { processAvatarImageFile, UserAvatar } from './UserAvatar';
 
 interface JoinScreenProps {
@@ -84,8 +85,14 @@ export function JoinScreen({
   const [qrError, setQrError] = useState<string | null>(null);
   const qrVideoRef = useRef<HTMLVideoElement | null>(null);
   const qrStreamRef = useRef<MediaStream | null>(null);
+  const qrTimerRef = useRef<number | null>(null);
+  const pendingInviteRoomIdRef = useRef<string | null>(initialRoomId || null);
 
   const stopQrScanner = () => {
+    if (qrTimerRef.current !== null) {
+      window.clearTimeout(qrTimerRef.current);
+      qrTimerRef.current = null;
+    }
     if (qrStreamRef.current) {
       qrStreamRef.current.getTracks().forEach((t) => t.stop());
       qrStreamRef.current = null;
@@ -100,6 +107,7 @@ export function JoinScreen({
   const applyInviteLink = (rawInput: string) => {
     const parsed = parseHostInviteInput(rawInput);
     if (parsed.roomId) {
+      pendingInviteRoomIdRef.current = parsed.roomId;
       setSelectedRoomId(parsed.roomId);
     }
     onChangeServerUrl(parsed.serverUrl);
@@ -109,6 +117,7 @@ export function JoinScreen({
   };
 
   const startQrScanner = async () => {
+    stopQrScanner();
     setQrError(null);
     const DetectorCtor = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => { detect: (src: HTMLVideoElement) => Promise<Array<{ rawValue?: string }>> } }).BarcodeDetector;
     if (!DetectorCtor || !navigator.mediaDevices?.getUserMedia) {
@@ -124,15 +133,15 @@ export function JoinScreen({
       setScanningQr(true);
       const detector = new DetectorCtor({ formats: ['qr_code'] });
 
-      setTimeout(() => {
-        if (qrVideoRef.current) {
+      window.setTimeout(() => {
+        if (qrVideoRef.current && qrStreamRef.current === stream) {
           qrVideoRef.current.srcObject = stream;
           void qrVideoRef.current.play();
         }
       }, 60);
 
       const scanLoop = async () => {
-        if (!qrStreamRef.current) return;
+        if (qrStreamRef.current !== stream) return;
         const vid = qrVideoRef.current;
         if (vid && vid.readyState >= 2) {
           try {
@@ -147,8 +156,8 @@ export function JoinScreen({
             // keep scanning
           }
         }
-        if (qrStreamRef.current) {
-          window.setTimeout(() => void scanLoop(), 300);
+        if (qrStreamRef.current === stream) {
+          qrTimerRef.current = window.setTimeout(() => void scanLoop(), 300);
         }
       };
       void scanLoop();
@@ -160,7 +169,13 @@ export function JoinScreen({
   const selectedRoom = rooms.find((r) => r.id === selectedRoomId) || rooms[0];
 
   useEffect(() => {
-    if (rooms.length > 0 && !rooms.some((r) => r.id === selectedRoomId)) {
+    if (rooms.length === 0) return;
+    if (pendingInviteRoomIdRef.current && rooms.some((r) => r.id === pendingInviteRoomIdRef.current)) {
+      setSelectedRoomId(pendingInviteRoomIdRef.current);
+      pendingInviteRoomIdRef.current = null;
+      return;
+    }
+    if (!rooms.some((r) => r.id === selectedRoomId)) {
       setSelectedRoomId(rooms[0].id);
     }
   }, [rooms, selectedRoomId]);
@@ -224,7 +239,7 @@ export function JoinScreen({
 
   return (
     <div className="min-h-screen w-full wl-bg-ambient flex flex-col items-center justify-center p-4 overflow-y-auto relative wl-animate-page">
-      {onOpenThemePicker && (
+      {onOpenThemePicker && !isTauriDesktop() && (
         <button
           type="button"
           onClick={onOpenThemePicker}
@@ -543,7 +558,8 @@ export function JoinScreen({
                   </button>
                   <button
                     type="submit"
-                    className="px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white cursor-pointer"
+                    disabled={!connected || !newRoomName.trim()}
+                    className="px-3.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-xs font-semibold text-white cursor-pointer"
                   >
                     Create & Join
                   </button>

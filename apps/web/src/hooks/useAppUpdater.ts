@@ -89,9 +89,43 @@ async function openExternalUrlSafely(url: string): Promise<void> {
   window.setTimeout(() => a.remove(), 500);
 }
 
-// Shared module-level cache so DesktopTitlebar & JoinScreen share one check
-let cachedResult: { checkedAt: number; status: UpdateStatus; info: AppUpdateInfo | null } | null = null;
+// Shared module-level reactive store so DesktopTitlebar & JoinScreen stay 100% in sync
+interface SharedUpdaterState {
+  status: UpdateStatus;
+  updateInfo: AppUpdateInfo | null;
+  progress: number;
+  statusMessage: string | null;
+  error: string | null;
+  checkedAt: number;
+}
+
+const sharedState: SharedUpdaterState = {
+  status: 'idle',
+  updateInfo: null,
+  progress: 0,
+  statusMessage: null,
+  error: null,
+  checkedAt: 0,
+};
+
+const stateSubscribers = new Set<() => void>();
+let checkSeq = 0;
 let inflightCheck: Promise<{ status: UpdateStatus; info: AppUpdateInfo | null; error?: string }> | null = null;
+let activePollTimer: number | null = null;
+
+function patchSharedState(patch: Partial<SharedUpdaterState>) {
+  Object.assign(sharedState, patch);
+  for (const fn of stateSubscribers) {
+    fn();
+  }
+}
+
+function stopSharedPolling() {
+  if (activePollTimer !== null) {
+    window.clearTimeout(activePollTimer);
+    activePollTimer = null;
+  }
+}
 
 async function fetchLatestUpdate(): Promise<{
   status: UpdateStatus;
@@ -164,7 +198,8 @@ async function fetchLatestUpdate(): Promise<{
     let hasUpdate = false;
     if (latestCommit && meta.commit && meta.commit !== 'dev') {
       const assetReadyForCommit = !commitTimeMs || assetTimeMs >= commitTimeMs - 120_000;
-      hasUpdate = latestCommit !== meta.commit && assetReadyForCommit;
+      const releaseIsNewerThanBuild = !buildTimeMs || !commitTimeMs || commitTimeMs > buildTimeMs - 60_000;
+      hasUpdate = latestCommit !== meta.commit && assetReadyForCommit && releaseIsNewerThanBuild;
     } else if (latestVersion !== meta.version) {
       hasUpdate = true;
     } else if (buildTimeMs && assetTimeMs > buildTimeMs + 15 * 60_000) {
@@ -193,46 +228,45 @@ async function fetchLatestUpdate(): Promise<{
 
 export function useAppUpdater() {
   const isNative = isTauriApp() || isCapacitorAndroid();
-  const [status, setStatus] = useState<UpdateStatus>(() => cachedResult?.status ?? 'idle');
-  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(() => cachedResult?.info ?? null);
-  const [progress, setProgress] = useState<number>(0);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
+  const [, forceTick] = useState(0);
+  const mountedRef = useRef(true);
 
-  const stopPolling = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    const listener = () => {
+      if (mountedRef.current) forceTick((n) => n + 1);
+    };
+    stateSubscribers.add(listener);
+    return () => {
+      mountedRef.current = false;
+      stateSubscribers.delete(listener);
+    };
   }, []);
-
-  useEffect(() => () => stopPolling(), [stopPolling]);
 
   const checkForUpdates = useCallback(
     async (force = false) => {
       if (!isNative) return;
-      if (!force && cachedResult && Date.now() - cachedResult.checkedAt < 5 * 60_000) {
-        setStatus(cachedResult.status);
-        setUpdateInfo(cachedResult.info);
+      if (sharedState.status === 'downloading' || sharedState.status === 'installing') return;
+      if (!force && sharedState.checkedAt > 0 && Date.now() - sharedState.checkedAt < 5 * 60_000) {
         return;
       }
 
-      setStatus('checking');
-      setError(null);
+      const seq = ++checkSeq;
+      patchSharedState({ status: 'checking', error: null });
 
       if (!inflightCheck || force) {
         inflightCheck = fetchLatestUpdate();
       }
       const res = await inflightCheck;
+      if (seq !== checkSeq) return;
       inflightCheck = null;
 
-      if (res.status !== 'error') {
-        cachedResult = { checkedAt: Date.now(), status: res.status, info: res.info };
-      }
-      setStatus(res.status);
-      setUpdateInfo(res.info);
-      setError(res.error ?? null);
+      patchSharedState({
+        checkedAt: res.status !== 'error' ? Date.now() : sharedState.checkedAt,
+        status: res.status,
+        updateInfo: res.info,
+        error: res.error ?? null,
+      });
     },
     [isNative]
   );
@@ -246,14 +280,19 @@ export function useAppUpdater() {
   }, [isNative, checkForUpdates]);
 
   const installUpdate = useCallback(async () => {
-    if (!updateInfo) return;
-    stopPolling();
-    setError(null);
-    setProgress(1);
-    setStatusMessage('Starting download...');
+    const info = sharedState.updateInfo;
+    if (!info) return;
+    if (sharedState.status === 'downloading' || sharedState.status === 'installing') return;
+
+    stopSharedPolling();
+    patchSharedState({
+      error: null,
+      progress: 1,
+      statusMessage: 'Starting download...',
+    });
 
     if (isTauriApp()) {
-      setStatus('downloading');
+      patchSharedState({ status: 'downloading' });
       const localOrigin = getLocalDesktopApiOrigin();
 
       // TIER 1: Localhost WLauncher server updater (works on ALL desktop binaries, shows real live % progress,
@@ -262,41 +301,61 @@ export function useAppUpdater() {
         const res = await fetch(`${localOrigin}/api/app/install-update`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: updateInfo.downloadUrl }),
+          body: JSON.stringify({ url: info.downloadUrl }),
         });
 
         if (res.ok) {
           let consecutiveNetErrs = 0;
-          pollTimerRef.current = window.setInterval(async () => {
+          const pollOnce = async () => {
             try {
               const pr = await fetch(`${localOrigin}/api/app/update-progress`, { cache: 'no-store' });
-              if (!pr.ok) return;
+              if (!pr.ok) {
+                activePollTimer = window.setTimeout(pollOnce, 400);
+                return;
+              }
               consecutiveNetErrs = 0;
               const data = (await pr.json()) as {
                 status: 'idle' | 'downloading' | 'installing' | 'error';
                 progress: number;
                 message?: string;
               };
-              setProgress(data.progress || 0);
-              if (data.message) setStatusMessage(data.message);
-              if (data.status === 'installing') {
-                setStatus('installing');
-              } else if (data.status === 'error') {
-                stopPolling();
-                setError(data.message || 'Update download failed.');
-                setStatusMessage(null);
-                setStatus('available');
+              if (data.status === 'idle') {
+                stopSharedPolling();
+                patchSharedState({ status: 'available', statusMessage: null, progress: 0 });
+                return;
               }
+              if (data.status === 'error') {
+                stopSharedPolling();
+                patchSharedState({
+                  error: data.message || 'Update download failed.',
+                  statusMessage: null,
+                  status: 'available',
+                  progress: 0,
+                });
+                return;
+              }
+              patchSharedState({
+                progress: data.progress || 0,
+                statusMessage: data.message || sharedState.statusMessage,
+                status: data.status === 'installing' ? 'installing' : 'downloading',
+              });
+              activePollTimer = window.setTimeout(pollOnce, 300);
             } catch {
               consecutiveNetErrs += 1;
-              // Once Node exits right as the silent installer runs, show "Restarting..." cleanly
+              // Once Node exits right as the silent installer runs, show "Restarting..." and stop polling
               if (consecutiveNetErrs >= 2) {
-                setStatus('installing');
-                setProgress(100);
-                setStatusMessage('Installing update & restarting WLauncher...');
+                stopSharedPolling();
+                patchSharedState({
+                  status: 'installing',
+                  progress: 100,
+                  statusMessage: 'Installing update & restarting WLauncher...',
+                });
+                return;
               }
+              activePollTimer = window.setTimeout(pollOnce, 400);
             }
-          }, 250);
+          };
+          activePollTimer = window.setTimeout(pollOnce, 250);
           return;
         }
       } catch {
@@ -307,13 +366,15 @@ export function useAppUpdater() {
       const w = window as unknown as { __TAURI__?: TauriCore };
       if (w.__TAURI__?.core?.invoke) {
         try {
-          setStatusMessage('Downloading installer...');
+          patchSharedState({ statusMessage: 'Downloading installer...' });
           await w.__TAURI__.core.invoke('download_and_install_update', {
-            url: updateInfo.downloadUrl,
+            url: info.downloadUrl,
           });
-          setStatus('installing');
-          setProgress(100);
-          setStatusMessage('Installing update & restarting...');
+          patchSharedState({
+            status: 'installing',
+            progress: 100,
+            statusMessage: 'Installing update & restarting...',
+          });
           return;
         } catch {
           // Fall through to Tier 3 (system browser download via permitted shell:open)
@@ -321,32 +382,29 @@ export function useAppUpdater() {
       }
 
       // TIER 3: Permitted Tauri shell:open -> downloads installer directly in Windows default browser
-      setStatusMessage('Opening installer download...');
-      await openExternalUrlSafely(updateInfo.downloadUrl);
-      setStatus('available');
-      setStatusMessage(null);
+      patchSharedState({ statusMessage: 'Opening installer download...' });
+      await openExternalUrlSafely(info.downloadUrl);
+      patchSharedState({ status: 'available', statusMessage: null });
       return;
     }
 
     // Android APK: download directly in system download manager to install in-place
-    setStatus('downloading');
-    setStatusMessage('Downloading latest APK...');
-    await openExternalUrlSafely(updateInfo.downloadUrl);
+    patchSharedState({ status: 'downloading', statusMessage: 'Downloading latest APK...' });
+    await openExternalUrlSafely(info.downloadUrl);
     window.setTimeout(() => {
-      setStatus('available');
-      setStatusMessage(null);
+      patchSharedState({ status: 'available', statusMessage: null });
     }, 2500);
-  }, [updateInfo, stopPolling]);
+  }, []);
 
   return {
     isNative,
     isDesktop: isTauriApp(),
     isAndroid: isCapacitorAndroid(),
-    status,
-    progress,
-    statusMessage,
-    updateInfo,
-    error,
+    status: sharedState.status,
+    progress: sharedState.progress,
+    statusMessage: sharedState.statusMessage,
+    updateInfo: sharedState.updateInfo,
+    error: sharedState.error,
     buildMeta: getAppBuildMeta(),
     checkForUpdates,
     installUpdate,

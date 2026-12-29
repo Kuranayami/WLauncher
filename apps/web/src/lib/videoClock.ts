@@ -7,6 +7,7 @@ let currentWholeSec = 0;
 const listeners = new Set<Listener>();
 
 export function publishVideoTime(sec: number): void {
+  if (!Number.isFinite(sec)) return;
   const whole = Math.max(0, Math.floor(sec));
   if (whole === currentWholeSec) return;
   currentWholeSec = whole;

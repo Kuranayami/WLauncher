@@ -38,15 +38,21 @@ fn ensure_prowlarr_started() {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         // 1. Try starting the Windows service if installed (no-op if not installed)
-        let _ = Command::new("sc")
+        let sc_ok = Command::new("sc")
             .args(["start", "Prowlarr"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
 
-        // 2. Also check standard standalone Prowlarr.exe locations if not running as a service
+        if sc_ok {
+            return;
+        }
+
+        // 2. Fall back to standard standalone Prowlarr.exe locations if not running as a service
         let candidates = [
             PathBuf::from(r"C:\ProgramData\Prowlarr\bin\Prowlarr.exe"),
             PathBuf::from(r"C:\Program Files\Prowlarr\Prowlarr.exe"),
@@ -166,6 +172,9 @@ fn spawn_localhost_server(app: &tauri::App) -> Option<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    if let Ok(exe_path) = std::env::current_exe() {
+        cmd.env("WLAUNCHER_DESKTOP_EXE", strip_verbatim_prefix(exe_path));
+    }
     if let Some(web_dir) = &cfg.web_dir {
         cmd.env("WLAUNCHER_WEB_DIR", web_dir);
     }
@@ -193,6 +202,19 @@ fn spawn_localhost_server(app: &tauri::App) -> Option<Child> {
 fn stop_server(state: &ServerProcessState) {
     if let Ok(mut guard) = state.child.lock() {
         if let Some(mut child) = guard.take() {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // Terminate the entire process tree (Node + ffmpeg + cloudflared + ssh children)
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -232,19 +254,53 @@ fn window_close(window: tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+fn window_is_maximized(window: tauri::WebviewWindow) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
 fn window_start_dragging(window: tauri::WebviewWindow) {
     let _ = window.start_dragging();
 }
 
+fn is_valid_update_url(url: &str) -> bool {
+    const ALLOWED_PREFIX: &str = "https://github.com/Kuranayami/WLauncher/releases/download/";
+    let Some(rest) = url.strip_prefix(ALLOWED_PREFIX) else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    if rest.is_empty()
+        || rest.contains("..")
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 2 || parts[0].is_empty() || !parts[1].ends_with(".exe") {
+        return false;
+    }
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    valid_seg(parts[0]) && valid_seg(parts[1])
+}
+
 #[tauri::command]
 async fn download_and_install_update(app: tauri::AppHandle, url: String) -> Result<String, String> {
-    const ALLOWED_PREFIX: &str = "https://github.com/Kuranayami/WLauncher/releases/download/";
-    if !url.starts_with(ALLOWED_PREFIX) || !url.ends_with(".exe") {
+    if !is_valid_update_url(&url) {
         return Err("Invalid update URL".to_string());
     }
 
     #[cfg(target_os = "windows")]
     {
+        use std::io::Read;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -273,6 +329,7 @@ async fn download_and_install_update(app: tauri::AppHandle, url: String) -> Resu
                 .map_err(|e| format!("Failed to start downloader: {}", e))?;
 
             if !status.success() {
+                let _ = std::fs::remove_file(&dest_clone);
                 return Err("Download failed. Check your internet connection and try again.".to_string());
             }
 
@@ -282,30 +339,66 @@ async fn download_and_install_update(app: tauri::AppHandle, url: String) -> Resu
                 let _ = std::fs::remove_file(&dest_clone);
                 return Err("Downloaded file was incomplete. Please try again.".to_string());
             }
+
+            // Verify valid Windows PE executable ('MZ' magic bytes)
+            let mut header = [0u8; 2];
+            let mut file = std::fs::File::open(&dest_clone)
+                .map_err(|_| "Could not verify downloaded installer.".to_string())?;
+            if file.read_exact(&mut header).is_err() || &header != b"MZ" {
+                let _ = std::fs::remove_file(&dest_clone);
+                return Err("Downloaded file is not a valid Windows installer.".to_string());
+            }
             Ok(())
         })
         .await
         .map_err(|e| format!("Update task error: {}", e))??;
 
-        let dest_str = dest.to_string_lossy().to_string().replace('"', "");
-        let installed_exe = std::env::var("LOCALAPPDATA")
-            .map(|d| format!(r"{}\WLauncher\wlauncher-desktop.exe", d))
-            .unwrap_or_default()
-            .replace('"', "");
-        let launch_cmd = if !installed_exe.is_empty() {
-            format!(
-                "timeout /T 2 /NOBREAK >NUL & \"{}\" /S & timeout /T 1 /NOBREAK >NUL & start \"\" \"{}\"",
-                dest_str, installed_exe
-            )
-        } else {
-            format!("timeout /T 2 /NOBREAK >NUL & start \"\" \"{}\"", dest_str)
-        };
-        Command::new("cmd")
-            .args(["/C", &launch_cmd])
+        let current_exe = std::env::current_exe()
+            .ok()
+            .map(strip_verbatim_prefix)
+            .unwrap_or_else(|| {
+                std::env::var("LOCALAPPDATA")
+                    .map(|d| PathBuf::from(d).join("WLauncher").join("wlauncher-desktop.exe"))
+                    .unwrap_or_default()
+            });
+
+        let ps_script = std::env::temp_dir().join("wlauncher-update.ps1");
+        let script_body = concat!(
+            "param([string]$SetupExe, [string]$AppExe)\r\n",
+            "Start-Sleep -Seconds 2\r\n",
+            "if ($SetupExe -and (Test-Path -LiteralPath $SetupExe)) {\r\n",
+            "  Start-Process -FilePath $SetupExe -ArgumentList '/S' -Wait\r\n",
+            "}\r\n",
+            "Start-Sleep -Seconds 1\r\n",
+            "if ($AppExe -and (Test-Path -LiteralPath $AppExe)) {\r\n",
+            "  Start-Process -FilePath $AppExe\r\n",
+            "}\r\n"
+        );
+        std::fs::write(&ps_script, script_body)
+            .map_err(|e| format!("Failed to prepare update helper: {}", e))?;
+
+        let mut ps_cmd = Command::new("powershell.exe");
+        ps_cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&ps_script)
+            .arg("-SetupExe")
+            .arg(&dest)
+            .arg("-AppExe")
+            .arg(&current_exe)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW);
+
+        ps_cmd
             .spawn()
             .map_err(|e| format!("Failed to launch installer: {}", e))?;
 
@@ -334,6 +427,7 @@ pub fn run() {
             check_server_ready,
             window_minimize,
             window_toggle_maximize,
+            window_is_maximized,
             window_close,
             window_start_dragging,
             download_and_install_update
@@ -344,8 +438,8 @@ pub fn run() {
                 let _ = win.set_decorations(false);
             }
 
-            // Auto-start WLauncher localhost server & Prowlarr (if installed) silently in the background
-            ensure_prowlarr_started();
+            // Auto-start Prowlarr (if installed) in a background thread so startup never blocks
+            std::thread::spawn(ensure_prowlarr_started);
             let spawned = spawn_localhost_server(app);
             if let Some(child) = spawned {
                 let state = app.state::<ServerProcessState>();
@@ -387,8 +481,14 @@ pub fn run() {
                     "open_browser" => {
                         #[cfg(target_os = "windows")]
                         {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                             let _ = Command::new("cmd")
                                 .args(["/C", "start", "", &format!("http://localhost:{}", SERVER_PORT)])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .creation_flags(CREATE_NO_WINDOW)
                                 .spawn();
                         }
                     }

@@ -99,12 +99,13 @@ interface SyncedPlayerProps {
   onSwitchMedia?: (media: MediaItem) => void;
   onBrowseEpisode?: (showTitle: string, season?: number, episode?: number) => void;
   userName?: string;
-  onNextInQueue: () => void;
+  onNextInQueue: (expectedMediaId?: string) => void;
   onAddSubtitle: (sub: SubtitleTrack) => void;
   onSendReaction: (emoji: string) => void;
   cinemaFocus?: boolean;
   onToggleCinemaFocus?: () => void;
   seekTriggerSec?: { seq: number; sec: number } | null;
+  onSeekTriggerConsumed?: () => void;
 }
 
 export function SyncedPlayer({
@@ -131,6 +132,7 @@ export function SyncedPlayer({
   cinemaFocus = false,
   onToggleCinemaFocus,
   seekTriggerSec,
+  onSeekTriggerConsumed,
 }: SyncedPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -379,6 +381,7 @@ export function SyncedPlayer({
     setAutoplayBlocked(false);
     setDismissedPreloadOverlay(false);
     setBufferedPct(0);
+    publishVideoTime(0);
     isLocallyBufferingRef.current = false;
     lastReportedPctRef.current = -1;
     lastProgressRef.current = { time: 0, atMs: Date.now() };
@@ -389,7 +392,11 @@ export function SyncedPlayer({
       (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
       (isRemoteTunnel || media!.streamUrl.includes('mode=remux') || media!.streamUrl.includes('mode=transcode'));
 
-    const expectedAtJoin = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
+    // Only apply room playback position if it actually belongs to this media item (never jump new episodes to old timestamp!)
+    const playbackMatchesMedia = Boolean(media && (!playback.mediaId || playback.mediaId === media.id));
+    const expectedAtJoin = playbackMatchesMedia
+      ? computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current)
+      : 0;
     const targetAtJoin = Math.max(0, expectedAtJoin - (playback.status === 'playing' ? syncDelaySec : 0));
     hlsResumeSecRef.current = targetAtJoin > 1 ? targetAtJoin : 0;
     if (!ffmpegAvailable && willUseServerSeek && Number.isFinite(targetAtJoin) && targetAtJoin > 3) {
@@ -550,7 +557,10 @@ export function SyncedPlayer({
     if (media.sourceType === 'local' || media.sourceType === 'torrent') {
       const [basePath, existingQs] = url.split('?');
       const params = new URLSearchParams(existingQs || '');
-      if (streamMode === 'transcode-1080') {
+      if (streamMode === 'transcode-1080-high') {
+        params.set('mode', 'transcode');
+        params.set('quality', '1080-high');
+      } else if (streamMode === 'transcode-1080') {
         params.set('mode', 'transcode');
         params.set('quality', '1080');
       } else if (streamMode === 'transcode-720') {
@@ -606,13 +616,19 @@ export function SyncedPlayer({
     preloadAbortRef.current = controller;
 
     const runPreload = async () => {
+      let headerTimedOut = false;
+      let headerTimer: number | null = null;
       try {
         setPreloadState({ status: 'loading', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
         onBufferingChange(true, undefined, false);
 
-        const headerTimer = window.setTimeout(() => controller.abort(), 8000);
+        headerTimer = window.setTimeout(() => {
+          headerTimedOut = true;
+          controller.abort();
+        }, 8000);
         const res = await fetch(networkStreamUrl, { signal: controller.signal });
         window.clearTimeout(headerTimer);
+        headerTimer = null;
         if (!res.ok || !res.body) {
           setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
           onBufferingChange(false, undefined, true);
@@ -679,8 +695,9 @@ export function SyncedPlayer({
         });
         onBufferingChange(false, 100, true);
       } catch (err) {
-        if ((err as Error).name === 'AbortError') return;
-        // Fallback smoothly to normal streaming (e.g. if remote CORS blocks fetch)
+        if (headerTimer !== null) window.clearTimeout(headerTimer);
+        if ((err as Error).name === 'AbortError' && !headerTimedOut) return;
+        // Fallback smoothly to normal streaming (e.g. if remote CORS blocks fetch or header timed out)
         setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
         onBufferingChange(false, 0, true);
       }
@@ -713,13 +730,25 @@ export function SyncedPlayer({
       hlsRef.current = null;
     }
     const video = videoRef.current;
-    if (!video || !isHlsStream || !hlsPlaylistUrl) return;
+    if (!video || !isHlsStream || !hlsPlaylistUrl || !media) return;
 
     let cancelled = false;
+    let retryTimer: number | null = null;
+    let safariMetaHandler: (() => void) | null = null;
+    let networkErrorRetries = 0;
+    let mediaErrorRetries = 0;
+
+    const playbackMatchesMedia = !playback.mediaId || playback.mediaId === media.id;
     const initialStart =
       hlsResumeSecRef.current > 1
         ? hlsResumeSecRef.current
-        : Math.max(0, computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current) - (playback.status === 'playing' ? syncDelaySec : 0));
+        : playbackMatchesMedia
+          ? Math.max(
+              0,
+              computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current) -
+                (playback.status === 'playing' ? syncDelaySec : 0)
+            )
+          : 0;
     hlsResumeSecRef.current = 0;
 
     void loadHlsCtor().then((Hls) => {
@@ -727,13 +756,15 @@ export function SyncedPlayer({
       const vid = videoRef.current;
 
       if (Hls.isSupported()) {
-        // On Localhost / LAN / Tailscale: start directly at 1080p High (4.5 Mbps CRF 19) for identical BluRay quality!
-        // On Serveo / Cloudflare public tunnels: start at 1080p Crisp (2.4 Mbps) and ABR-adapt smoothly with ZERO buffering!
+        // NOTE: hls.js sorts master.m3u8 levels ASCENDING by height/bitrate:
+        //   0 = 720p Smooth (1.3 Mbps), 1 = 1080p Crisp (2.4 Mbps), 2 = 1080p High (4.5 Mbps CRF 19)
+        // On Localhost / LAN / Tailscale: start directly at level 2 (1080p High) for identical BluRay quality!
+        // On Serveo / Cloudflare public tunnels: start at level 1 (1080p Crisp) and ABR-adapt smoothly!
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: false,
           startPosition: initialStart > 1 ? initialStart : -1,
-          startLevel: streamMode === 'default' ? (isRemoteTunnel ? 1 : 0) : -1,
+          startLevel: streamMode === 'default' ? (isRemoteTunnel ? 1 : 2) : -1,
           abrEwmaDefaultEstimate: isRemoteTunnel ? 2_800_000 : 25_000_000,
           abrBandWidthFactor: 0.85,
           abrBandWidthUpFactor: 0.7,
@@ -755,8 +786,11 @@ export function SyncedPlayer({
         hls.attachMedia(vid);
 
         hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          networkErrorRetries = 0;
+          mediaErrorRetries = 0;
           setIsSeekingStream(false);
-          const startLvl = data.levels[hls.startLevel >= 0 ? hls.startLevel : 0];
+          const lvlIdx = hls.startLevel >= 0 ? Math.min(data.levels.length - 1, hls.startLevel) : data.levels.length - 1;
+          const startLvl = data.levels[Math.max(0, lvlIdx)];
           if (startLvl?.height) {
             setHlsTelemetry((prev) => ({ ...prev, height: startLvl.height }));
           }
@@ -776,11 +810,26 @@ export function SyncedPlayer({
         });
 
         hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            hls.startLoad();
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
+          if (!data.fatal || cancelled) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkErrorRetries < 4) {
+            networkErrorRetries += 1;
+            const delayMs = 1000 * networkErrorRetries;
+            if (retryTimer !== null) window.clearTimeout(retryTimer);
+            retryTimer = window.setTimeout(() => {
+              if (!cancelled && hlsRef.current === hls) {
+                hls.startLoad();
+              }
+            }, delayMs);
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaErrorRetries < 3) {
+            mediaErrorRetries += 1;
+            if (retryTimer !== null) window.clearTimeout(retryTimer);
+            retryTimer = window.setTimeout(() => {
+              if (!cancelled && hlsRef.current === hls) {
+                hls.recoverMediaError();
+              }
+            }, 800);
+          } else {
+            setSyncBadge({ label: 'Stream error — hit Re-sync', ok: false });
           }
         });
         return;
@@ -790,27 +839,38 @@ export function SyncedPlayer({
       if (vid.canPlayType('application/vnd.apple.mpegurl')) {
         vid.src = hlsPlaylistUrl;
         if (initialStart > 1) {
-          const onMeta = () => {
+          safariMetaHandler = () => {
             try {
               vid.currentTime = initialStart;
             } catch {
               // ignore
             }
-            vid.removeEventListener('loadedmetadata', onMeta);
+            if (safariMetaHandler) {
+              vid.removeEventListener('loadedmetadata', safariMetaHandler);
+              safariMetaHandler = null;
+            }
           };
-          vid.addEventListener('loadedmetadata', onMeta);
+          vid.addEventListener('loadedmetadata', safariMetaHandler);
         }
       }
     });
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (safariMetaHandler && videoRef.current) {
+        videoRef.current.removeEventListener('loadedmetadata', safariMetaHandler);
+        safariMetaHandler = null;
+      }
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [hlsPlaylistUrl, isHlsStream, media?.id]);
+  }, [hlsPlaylistUrl, isHlsStream, media?.id, isRemoteTunnel, streamMode]);
 
   // Poll /api/engine/stats ONLY when user opens the "Stats for Nerds" HUD (0 overhead when closed!)
   useEffect(() => {
@@ -856,7 +916,22 @@ export function SyncedPlayer({
     return [...base, ...extra.filter((s) => !seen.has(s.id))];
   }, [media?.subtitles, probedMeta?.subtitles]);
 
-  // Manage active HTML5 text track
+  // Clean up dangling timers & reset shared clock on unmount
+  useEffect(() => {
+    return () => {
+      if (waitingTimerRef.current !== null) {
+        window.clearTimeout(waitingTimerRef.current);
+        waitingTimerRef.current = null;
+      }
+      if (hideTimerRef.current !== null) {
+        window.clearTimeout(hideTimerRef.current);
+        hideTimerRef.current = null;
+      }
+      publishVideoTime(0);
+    };
+  }, []);
+
+  // Manage active HTML5 text track (re-runs after seek/remount so subtitles never vanish!)
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -865,12 +940,13 @@ export function SyncedPlayer({
       const t = tracks[i];
       t.mode = t.id === activeSubId ? 'showing' : 'disabled';
     }
-  }, [activeSubId, allSubtitles]);
+  }, [activeSubId, allSubtitles, effectiveOffset, effectiveVideoSrc, isHlsStream, media?.id]);
 
   // External seek requests (e.g. clicking a timestamp in chat)
   useEffect(() => {
     if (!seekTriggerSec || !canControl || !media) return;
     onCommand({ action: 'seek', positionSec: seekTriggerSec.sec });
+    onSeekTriggerConsumed?.();
   }, [seekTriggerSec?.seq]);
 
   const isLocalTimeBuffered = (video: HTMLVideoElement, localTarget: number): boolean => {
@@ -901,6 +977,8 @@ export function SyncedPlayer({
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !media) return;
+    // Ignore stale playback events belonging to a previous episode during rapid media swaps
+    if (playback.mediaId && playback.mediaId !== media.id) return;
 
     const isExplicitRoomUpdate = playback.updatedAtMs !== lastPlaybackUpdatedAtRef.current;
     lastPlaybackUpdatedAtRef.current = playback.updatedAtMs;
@@ -958,9 +1036,13 @@ export function SyncedPlayer({
     video.playbackRate = playback.playbackRate || 1;
 
     if (playback.status === 'playing') {
-      const p = video.play();
-      if (p) {
-        p.then(() => setAutoplayBlocked(false)).catch(() => setAutoplayBlocked(true));
+      // Skip premature play() when HLS hasn't attached or RAM preload is still fetching
+      const hasAttachedSource = isHlsStream ? video.readyState >= 1 : Boolean(effectiveVideoSrc);
+      if (hasAttachedSource) {
+        const p = video.play();
+        if (p) {
+          p.then(() => setAutoplayBlocked(false)).catch(() => setAutoplayBlocked(true));
+        }
       }
     } else {
       video.pause();
@@ -971,7 +1053,7 @@ export function SyncedPlayer({
     }, 300);
 
     return () => window.clearTimeout(timer);
-  }, [playback, media?.id, effectiveVideoSrc, isServerSeekStream]);
+  }, [playback, media?.id, effectiveVideoSrc, isServerSeekStream, isHlsStream, isNonLocalViewer, syncDelaySec]);
 
   // Zero-loop continuous sync & stall-recovery monitor while playing
   useEffect(() => {
@@ -1079,8 +1161,9 @@ export function SyncedPlayer({
           setSyncBadge({ label: 'Syncing to live…', ok: false });
           triggerServerStreamJump(expected, true, true);
         } else {
-          // Inside cooldown window -> hold 1.00x if buffer is thin, else gentle 1.06x
-          const nextRate = driftSec < 0 && bufferedAhead < 5 ? baseRate : Number((baseRate * 1.06).toFixed(2));
+          // Inside cooldown window -> hold 1.00x if buffer is thin, else gently glide toward room clock
+          const factor = driftSec < 0 ? (bufferedAhead < 5 ? 1 : 1.06) : 0.94;
+          const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
           if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
           setSyncBadge({ label: `Smoothing (${absDrift.toFixed(1)}s)`, ok: true });
         }
@@ -1180,7 +1263,18 @@ export function SyncedPlayer({
     }, 1500);
 
     return () => window.clearInterval(interval);
-  }, [media, playback, isServerSeekStream, streamStartOffset, autoplayBlocked, totalDuration]);
+  }, [
+    media,
+    playback,
+    isServerSeekStream,
+    isHlsStream,
+    isNonLocalViewer,
+    syncDelaySec,
+    isMobileDevice,
+    streamStartOffset,
+    autoplayBlocked,
+    totalDuration,
+  ]);
 
   // Watchdog: browsers stop firing onProgress when paused once their pause buffer fills,
   // so periodically check readyState/buffered while locally buffering to guarantee we NEVER get stuck!
@@ -1319,13 +1413,7 @@ export function SyncedPlayer({
 
   const handleSeekBarChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!canControl || !media) return;
-    const next = Number(e.target.value);
-    setScrubSec(next);
-    // For direct local/MP4 streams (no server FFmpeg restart), seek immediately on click/drag
-    if (!isServerSeekStream) {
-      setCurrentTime(next);
-      onCommand({ action: 'seek', positionSec: next });
-    }
+    setScrubSec(Number(e.target.value));
   };
 
   const toggleFullscreen = () => {
@@ -1515,11 +1603,16 @@ export function SyncedPlayer({
               if (Number.isFinite(v.duration) && v.duration > 0) {
                 setDuration((prev) => (isServerSeekStream ? Math.max(prev, effectiveOffset + v.duration) : v.duration));
               }
-              if (!isServerSeekStream) {
+              // Re-apply active subtitle track immediately after metadata loads / track remounts
+              for (let i = 0; i < v.textTracks.length; i++) {
+                v.textTracks[i].mode = v.textTracks[i].id === activeSubId ? 'showing' : 'disabled';
+              }
+              if (!isServerSeekStream && (!playback.mediaId || playback.mediaId === media.id)) {
                 const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
-                if (expected > 0.5 && Number.isFinite(expected)) {
+                const target = Math.max(0, expected - (playback.status === 'playing' ? syncDelaySec : 0));
+                if (target > 0.5 && Number.isFinite(target) && Math.abs(v.currentTime - target) > 1.5) {
                   try {
-                    v.currentTime = expected;
+                    v.currentTime = target;
                   } catch {
                     // ignore
                   }
@@ -1640,7 +1733,7 @@ export function SyncedPlayer({
             }}
             onEnded={() => {
               if (canControl && queueCount > 0) {
-                onNextInQueue();
+                onNextInQueue(media.id);
               }
             }}
             className="w-full h-full object-contain cursor-pointer"
@@ -2180,6 +2273,11 @@ export function SyncedPlayer({
                   <button
                     type="button"
                     onClick={() => {
+                      if (preloadAbortRef.current) {
+                        preloadAbortRef.current.abort();
+                        preloadAbortRef.current = null;
+                      }
+                      setZeroLagEnabled(false);
                       setDismissedPreloadOverlay(true);
                       if (canControl) {
                         onCommand({ action: 'play', positionSec: playback.positionSec });
@@ -2270,12 +2368,12 @@ export function SyncedPlayer({
                   value={Math.min(displayTime, sliderMax)}
                   disabled={!canControl}
                   onChange={handleSeekBarChange}
-                  onPointerUp={(e) => {
-                    if (isServerSeekStream) commitSeek(Number(e.currentTarget.value));
+                  onPointerUp={(e) => commitSeek(Number(e.currentTarget.value))}
+                  onPointerCancel={() => setScrubSec(null)}
+                  onBlur={() => {
+                    if (scrubSec !== null) commitSeek(scrubSec);
                   }}
-                  onKeyUp={(e) => {
-                    if (isServerSeekStream) commitSeek(Number(e.currentTarget.value));
-                  }}
+                  onKeyUp={(e) => commitSeek(Number(e.currentTarget.value))}
                   className="absolute inset-0 w-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
                 />
               </div>
@@ -2344,7 +2442,7 @@ export function SyncedPlayer({
                 {queueCount > 0 && canControl && (
                   <button
                     type="button"
-                    onClick={onNextInQueue}
+                    onClick={() => onNextInQueue(media.id)}
                     className="p-1.5 rounded-lg hover:bg-white/10 text-cyan-300 cursor-pointer"
                     title="Next in queue"
                   >
@@ -2478,10 +2576,11 @@ export function SyncedPlayer({
                   type="button"
                   onClick={() => {
                     const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
+                    const target = Math.max(0, expected - (playback.status === 'playing' ? syncDelaySec : 0));
                     if (isServerSeekStream) {
                       triggerServerStreamJump(expected, playback.status === 'playing', true);
                     } else if (videoRef.current) {
-                      videoRef.current.currentTime = expected;
+                      videoRef.current.currentTime = target;
                     }
                   }}
                   className="p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"

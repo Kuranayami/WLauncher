@@ -75,13 +75,14 @@ export function TorrentsPanel({
   onPlayMediaInRoom,
   onAddMediaToQueue,
 }: TorrentsPanelProps) {
-  const [subTab, setSubTab] = useState<SubTab>('browser');
+  const [subTab, setSubTab] = useState<SubTab>(isLocalHost ? 'browser' : 'active');
 
   // Active streamer state
   const [torrents, setTorrents] = useState<TorrentInfo[]>([]);
   const [magnetInput, setMagnetInput] = useState('');
   const [adding, setAdding] = useState(false);
   const [busyFileKey, setBusyFileKey] = useState<string | null>(null);
+  const [queueingAllHash, setQueueingAllHash] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -118,6 +119,7 @@ export function TorrentsPanel({
   const [busyResultId, setBusyResultId] = useState<string | null>(null);
   const [batchAdding, setBatchAdding] = useState(false);
   const searchSeqRef = useRef(0);
+  const initialSearchDoneRef = useRef(false);
 
   const base = getApiBaseUrl(serverUrl);
 
@@ -175,6 +177,11 @@ export function TorrentsPanel({
   };
 
   const runSearch = async (q: string, provId = selectedProviderFilter) => {
+    if (!isLocalHost) {
+      setSearchResults([]);
+      setProviderErrors([]);
+      return;
+    }
     const seq = ++searchSeqRef.current;
     setSearching(true);
     setError(null);
@@ -184,8 +191,14 @@ export function TorrentsPanel({
       if (q.trim()) qs.set('q', q.trim());
       if (provId && provId !== 'all') qs.set('providerId', provId);
       const res = await fetch(`${base}/api/torrents/search?${qs.toString()}`);
-      const data: TorrentSearchResponse = await res.json();
+      const data = (await res.json().catch(() => ({}))) as Partial<TorrentSearchResponse> & { error?: string };
       if (seq !== searchSeqRef.current) return;
+      if (!res.ok) {
+        setError(data.error || 'Failed to search torrent providers.');
+        setSearchResults([]);
+        setProviderErrors([]);
+        return;
+      }
       setSearchResults(data.results ?? []);
       setProviderErrors(data.providerErrors ?? []);
     } catch {
@@ -203,6 +216,17 @@ export function TorrentsPanel({
     void fetchTorrents();
   }, [serverUrl]);
 
+  // Reset provider dropdown if the selected provider gets disabled or deleted
+  useEffect(() => {
+    if (
+      selectedProviderFilter !== 'all' &&
+      providers.length > 0 &&
+      !providers.some((p) => p.id === selectedProviderFilter && p.enabled)
+    ) {
+      setSelectedProviderFilter('all');
+    }
+  }, [providers, selectedProviderFilter]);
+
   // Performance: only poll torrent progress when viewing Active Streamer or when a torrent is actively downloading
   const hasActiveDownloads = torrents.some((t) => t.progress < 1 && !t.paused);
   useEffect(() => {
@@ -213,28 +237,43 @@ export function TorrentsPanel({
 
   // Auto-populate and search when user jumps here from Discover / Watchlist / Player
   useEffect(() => {
-    if (contextTitle) {
+    const hasContext = Boolean(
+      (contextTitle && contextTitle.trim()) ||
+        contextSeason ||
+        contextEpisode ||
+        (contextAudioFilter && contextAudioFilter !== 'all')
+    );
+    if (hasContext) {
+      initialSearchDoneRef.current = true;
       const nextAudio = contextAudioFilter ?? 'all';
+      const baseTitle = (contextTitle ?? '').trim();
       const dubSuffix =
-        nextAudio === 'tagalog' ? ' Tagalog' : nextAudio === 'dub' ? ' Dub' : '';
+        baseTitle && nextAudio === 'tagalog'
+          ? ' Tagalog'
+          : baseTitle && nextAudio === 'dub'
+            ? ' Dub'
+            : '';
       const seSuffix =
         contextSeason && contextEpisode
           ? ` S${String(contextSeason).padStart(2, '0')}E${String(contextEpisode).padStart(2, '0')}`
           : contextSeason
             ? ` S${String(contextSeason).padStart(2, '0')}`
             : '';
-      const fullQuery = `${contextTitle}${seSuffix}${dubSuffix}`.trim();
+      const fullQuery = `${baseTitle}${seSuffix}${dubSuffix}`.trim();
       setSearchQuery(fullQuery);
       setAudioFilter(nextAudio);
       setSeasonFilter(contextSeason ? String(contextSeason) : 'all');
       setEpisodeFilter(contextEpisode ? String(contextEpisode) : '');
-      setSubTab('browser');
-      void runSearch(fullQuery, selectedProviderFilter);
+      setSubTab(isLocalHost ? 'browser' : 'active');
+      if (isLocalHost) {
+        void runSearch(fullQuery, selectedProviderFilter);
+      }
       onClearContextTitle?.();
-    } else if (searchResults.length === 0) {
+    } else if (!initialSearchDoneRef.current && isLocalHost) {
+      initialSearchDoneRef.current = true;
       void runSearch('', 'all');
     }
-  }, [contextTitle, contextSeason, contextEpisode, contextAudioFilter]);
+  }, [contextTitle, contextSeason, contextEpisode, contextAudioFilter, isLocalHost]);
 
   // Parse season/episode metadata for every search result
   const enrichedResults = useMemo(() => {
@@ -376,12 +415,14 @@ export function TorrentsPanel({
       const form = new FormData();
       form.append('file', file);
       const res = await fetch(`${base}/api/torrents/add`, { method: 'POST', body: form });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) setError(data.error || 'Failed to add .torrent file.');
       else {
         flashStatus(`Added "${data.name}"!`);
         void fetchTorrents();
       }
+    } catch {
+      setError('Failed to upload .torrent file to host server.');
     } finally {
       setAdding(false);
     }
@@ -487,27 +528,51 @@ export function TorrentsPanel({
   };
 
   const handleRemoveTorrent = async (infoHash: string, deleteFiles: boolean) => {
-    await fetch(`${base}/api/torrents/${infoHash}?deleteFiles=${deleteFiles ? '1' : '0'}`, {
-      method: 'DELETE',
-    });
+    try {
+      const res = await fetch(`${base}/api/torrents/${infoHash}?deleteFiles=${deleteFiles ? '1' : '0'}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || 'Could not remove torrent.');
+      }
+    } catch {
+      setError('Could not reach host server to remove torrent.');
+    }
     void fetchTorrents();
   };
 
   const handleToggleProvider = async (id: string, enabled: boolean) => {
-    await fetch(`${base}/api/providers/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
+    try {
+      const res = await fetch(`${base}/api/providers/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || 'Could not toggle provider.');
+      }
+    } catch {
+      setError('Could not reach host server.');
+    }
     void fetchProviders();
   };
 
   const handleToggleAllProviders = async (enabled: boolean) => {
-    await fetch(`${base}/api/providers/toggle-all`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled }),
-    });
+    try {
+      const res = await fetch(`${base}/api/providers/toggle-all`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || 'Could not update providers.');
+      }
+    } catch {
+      setError('Could not reach host server.');
+    }
     void fetchProviders();
   };
 
@@ -527,7 +592,7 @@ export function TorrentsPanel({
           apiKey: newProvKey.trim() || undefined,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setError(data.error || 'Failed to add provider.');
         return;
@@ -537,13 +602,23 @@ export function TorrentsPanel({
       setNewProvKey('');
       flashStatus(`Activated source "${data.name}"!`);
       void fetchProviders();
+    } catch {
+      setError('Could not reach host server to add provider.');
     } finally {
       setSavingProv(false);
     }
   };
 
   const handleDeleteProvider = async (id: string) => {
-    await fetch(`${base}/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    try {
+      const res = await fetch(`${base}/api/providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || 'Could not delete provider.');
+      }
+    } catch {
+      setError('Could not reach host server.');
+    }
     void fetchProviders();
   };
 
@@ -933,7 +1008,22 @@ export function TorrentsPanel({
           )}
 
           {/* Results List */}
-          {searching ? (
+          {!isLocalHost ? (
+            <div className="py-14 text-center rounded-2xl border border-dashed border-white/10 bg-[#10131e]/60 space-y-3">
+              <Server className="w-8 h-8 text-slate-600 mx-auto" />
+              <p className="text-sm font-semibold text-slate-200">Host-Only Torrent Browser</p>
+              <p className="text-xs text-slate-400 max-w-md mx-auto">
+                Only the host PC can search torrent indexers and add magnets. Open <strong>Active Streamer</strong> to watch or queue episodes already loaded by the host.
+              </p>
+              <button
+                type="button"
+                onClick={() => setSubTab('active')}
+                className="px-4 py-2 rounded-xl wl-btn-accent text-xs font-semibold cursor-pointer"
+              >
+                Open Active Streamer
+              </button>
+            </div>
+          ) : searching ? (
             <div className="py-16 flex flex-col items-center justify-center gap-2 text-slate-400">
               <Loader2 className="w-7 h-7 animate-spin text-cyan-400" />
               <span className="text-xs">Searching {activeProviderCount} active torrent source(s)...</span>
@@ -1201,16 +1291,27 @@ export function TorrentsPanel({
                             {visibleVideos.length > 1 && (
                               <button
                                 type="button"
+                                disabled={queueingAllHash === t.infoHash}
                                 onClick={async () => {
-                                  for (const vf of visibleVideos) {
-                                    await handleStreamFile(t.infoHash, vf.index, 'queue');
+                                  if (queueingAllHash) return;
+                                  setQueueingAllHash(t.infoHash);
+                                  try {
+                                    for (const vf of visibleVideos) {
+                                      await handleStreamFile(t.infoHash, vf.index, 'queue');
+                                    }
+                                  } finally {
+                                    setQueueingAllHash(null);
                                   }
                                 }}
-                                className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
+                                className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-50 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer"
                                 title="Queue all episodes in this season"
                               >
-                                <ListPlus className="w-3.5 h-3.5" />
-                                Queue All ({visibleVideos.length})
+                                {queueingAllHash === t.infoHash ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <ListPlus className="w-3.5 h-3.5" />
+                                )}
+                                {queueingAllHash === t.infoHash ? 'Queueing...' : `Queue All (${visibleVideos.length})`}
                               </button>
                             )}
                             <button

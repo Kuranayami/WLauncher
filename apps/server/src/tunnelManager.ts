@@ -45,23 +45,73 @@ export class TunnelManager {
   private dnsWarning: string | undefined;
   private readonly port: number;
   private cloudflaredPath: string | null;
+  private lastCloudflaredCheckMs = 0;
+  private stoppedByUser = false;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
 
   constructor(port: number) {
     this.port = port;
     this.cloudflaredPath = findCloudflaredBinary();
+    this.lastCloudflaredCheckMs = Date.now();
+  }
+
+  private clearTimers(): void {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private startHttpKeepalive(url: string): void {
+    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
+    // Keep free SSH reverse tunnels (Serveo / localhost.run) active through 2+ hour movies
+    this.keepaliveTimer = setInterval(() => {
+      if (this.publicUrl !== url || this.stoppedByUser) return;
+      fetch(`${url}/api/info`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => {});
+    }, 45_000);
+  }
+
+  private scheduleAutoReconnect(kind: 'cloudflared' | 'serveo' | 'localhost-run'): void {
+    if (this.stoppedByUser || this.reconnectAttempts >= 15) return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectAttempts += 1;
+    const delayMs = Math.min(10_000, 1500 * this.reconnectAttempts);
+    this.lastError = `Public tunnel dropped — automatically reconnecting (${this.reconnectAttempts}/15)...`;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stoppedByUser || this.proc) return;
+      if (kind === 'cloudflared') {
+        void this.startCloudflared();
+      } else if (kind === 'serveo') {
+        void this.startReliableBackup();
+      } else {
+        void this.startLocalhostRun();
+      }
+    }, delayMs);
   }
 
   isCloudflaredAvailable(): boolean {
-    if (!this.cloudflaredPath) {
+    if (!this.cloudflaredPath && Date.now() - this.lastCloudflaredCheckMs > 60_000) {
+      this.lastCloudflaredCheckMs = Date.now();
       this.cloudflaredPath = findCloudflaredBinary();
     }
     return Boolean(this.cloudflaredPath);
   }
 
-  async getStatus(): Promise<TunnelStatus> {
+  async getStatus(roomId?: string): Promise<TunnelStatus> {
     const localUrl = `http://localhost:${this.port}`;
     const lanUrls = getLanIpv4Addresses().map((ip) => `http://${ip}:${this.port}`);
-    const shareTarget = this.publicUrl || lanUrls[0] || localUrl;
+    const shareBase = this.publicUrl || lanUrls[0] || localUrl;
+    const shareTarget = roomId ? `${shareBase}/?room=${encodeURIComponent(roomId)}` : shareBase;
 
     let qrDataUrl: string | undefined;
     try {
@@ -110,6 +160,7 @@ export class TunnelManager {
     }
 
     this.stop();
+    this.stoppedByUser = false;
 
     return new Promise((resolve) => {
       // Use --protocol http2 so residential/mobile ISPs that throttle/block UDP QUIC (7844) connect reliably!
@@ -120,6 +171,7 @@ export class TunnelManager {
       );
       this.proc = child;
       this.provider = 'cloudflared';
+      let everHadUrl = false;
 
       let settled = false;
       let registeredTimer: ReturnType<typeof setTimeout> | null = null;
@@ -143,15 +195,24 @@ export class TunnelManager {
       const timeout = setTimeout(() => {
         if (!this.publicUrl) {
           this.lastError = 'Timed out waiting for Cloudflare Quick Tunnel URL. Check your internet connection and retry.';
+          if (this.proc === child) {
+            this.stop();
+          } else {
+            try { child.kill(); } catch {}
+          }
         }
         void finish();
       }, 25000);
 
+      let outputBuf = '';
       const handleChunk = (chunk: Buffer) => {
         const text = chunk.toString('utf-8');
-        const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+        outputBuf = (outputBuf + text).slice(-4096);
+        const match = outputBuf.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
         if (match && !this.publicUrl) {
           this.publicUrl = match[0];
+          everHadUrl = true;
+          this.reconnectAttempts = 0;
           this.lastError = undefined;
           // Wait briefly for Cloudflare edge registration before returning the shareable link
           if (!registeredTimer) {
@@ -160,7 +221,7 @@ export class TunnelManager {
             }, 4500);
           }
         }
-        if (this.publicUrl && /Registered tunnel connection/i.test(text)) {
+        if (this.publicUrl && /Registered tunnel connection/i.test(outputBuf)) {
           void finish();
         }
       };
@@ -176,15 +237,20 @@ export class TunnelManager {
           }
           this.publicUrl = null;
           this.provider = 'none';
+          if (everHadUrl && !this.stoppedByUser) {
+            this.scheduleAutoReconnect('cloudflared');
+          }
         }
         void finish();
       });
 
       child.on('error', (err) => {
-        this.lastError = err.message;
-        this.proc = null;
-        this.publicUrl = null;
-        this.provider = 'none';
+        if (this.proc === child) {
+          this.lastError = err.message;
+          this.proc = null;
+          this.publicUrl = null;
+          this.provider = 'none';
+        }
         void finish();
       });
     });
@@ -198,6 +264,7 @@ export class TunnelManager {
     }
 
     this.stop();
+    this.stoppedByUser = false;
 
     return new Promise((resolve) => {
       const nullHostFile = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -212,7 +279,11 @@ export class TunnelManager {
           '-o',
           'ConnectTimeout=10',
           '-o',
-          'ServerAliveInterval=30',
+          'ServerAliveInterval=15',
+          '-o',
+          'ServerAliveCountMax=6',
+          '-o',
+          'TCPKeepAlive=yes',
           '-o',
           'ExitOnForwardFailure=yes',
           '-R',
@@ -223,6 +294,7 @@ export class TunnelManager {
       );
       this.proc = child;
       this.provider = 'serveo';
+      let everHadUrl = false;
 
       let settled = false;
       const finish = async () => {
@@ -235,17 +307,26 @@ export class TunnelManager {
       const timeout = setTimeout(() => {
         if (!this.publicUrl) {
           this.lastError = 'Timed out connecting to Serveo public tunnel.';
+          if (this.proc === child) {
+            this.stop();
+          } else {
+            try { child.kill(); } catch {}
+          }
         }
         void finish();
       }, 16000);
 
+      let outputBuf = '';
       const handleChunk = (chunk: Buffer) => {
-        const text = chunk.toString('utf-8');
-        const match = text.match(/https:\/\/[a-zA-Z0-9.-]+\.(?:serveousercontent\.com|serveo\.net)/);
+        outputBuf = (outputBuf + chunk.toString('utf-8')).slice(-4096);
+        const match = outputBuf.match(/https:\/\/[a-zA-Z0-9.-]+\.(?:serveousercontent\.com|serveo\.net)/);
         if (match && !this.publicUrl) {
           this.publicUrl = match[0];
+          everHadUrl = true;
+          this.reconnectAttempts = 0;
           this.lastError = undefined;
           this.dnsWarning = undefined;
+          this.startHttpKeepalive(match[0]);
           void finish();
         }
       };
@@ -256,20 +337,29 @@ export class TunnelManager {
       child.on('exit', (code) => {
         if (this.proc === child) {
           this.proc = null;
+          if (this.keepaliveTimer) {
+            clearInterval(this.keepaliveTimer);
+            this.keepaliveTimer = null;
+          }
           if (!this.publicUrl) {
             this.lastError = `Serveo tunnel exited with code ${code ?? 'unknown'}.`;
           }
           this.publicUrl = null;
           this.provider = 'none';
+          if (everHadUrl && !this.stoppedByUser) {
+            this.scheduleAutoReconnect('serveo');
+          }
         }
         void finish();
       });
 
       child.on('error', (err) => {
-        this.lastError = `Serveo tunnel unavailable: ${err.message}`;
-        this.proc = null;
-        this.publicUrl = null;
-        this.provider = 'none';
+        if (this.proc === child) {
+          this.lastError = `Serveo tunnel unavailable: ${err.message}`;
+          this.proc = null;
+          this.publicUrl = null;
+          this.provider = 'none';
+        }
         void finish();
       });
     });
@@ -291,6 +381,7 @@ export class TunnelManager {
     }
 
     this.stop();
+    this.stoppedByUser = false;
 
     return new Promise((resolve) => {
       const nullHostFile = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -305,7 +396,11 @@ export class TunnelManager {
           '-o',
           'ConnectTimeout=10',
           '-o',
-          'ServerAliveInterval=30',
+          'ServerAliveInterval=15',
+          '-o',
+          'ServerAliveCountMax=6',
+          '-o',
+          'TCPKeepAlive=yes',
           '-R',
           `80:127.0.0.1:${this.port}`,
           'nokey@localhost.run',
@@ -314,6 +409,7 @@ export class TunnelManager {
       );
       this.proc = child;
       this.provider = 'localhost-run';
+      let everHadUrl = false;
 
       let settled = false;
       const finish = async () => {
@@ -326,17 +422,26 @@ export class TunnelManager {
       const timeout = setTimeout(() => {
         if (!this.publicUrl) {
           this.lastError = 'Timed out connecting to localhost.run SSH tunnel.';
+          if (this.proc === child) {
+            this.stop();
+          } else {
+            try { child.kill(); } catch {}
+          }
         }
         void finish();
       }, 20000);
 
+      let outputBuf = '';
       const handleChunk = (chunk: Buffer) => {
-        const text = chunk.toString('utf-8');
-        const match = text.match(/https:\/\/[a-zA-Z0-9.-]+\.lhr\.life/);
+        outputBuf = (outputBuf + chunk.toString('utf-8')).slice(-4096);
+        const match = outputBuf.match(/https:\/\/[a-zA-Z0-9.-]+\.lhr\.life/);
         if (match && !this.publicUrl) {
           this.publicUrl = match[0];
+          everHadUrl = true;
+          this.reconnectAttempts = 0;
           this.lastError = undefined;
           this.dnsWarning = undefined;
+          this.startHttpKeepalive(match[0]);
           void finish();
         }
       };
@@ -347,20 +452,29 @@ export class TunnelManager {
       child.on('exit', (code) => {
         if (this.proc === child) {
           this.proc = null;
+          if (this.keepaliveTimer) {
+            clearInterval(this.keepaliveTimer);
+            this.keepaliveTimer = null;
+          }
           if (!this.publicUrl) {
             this.lastError = `Backup tunnel (ssh) exited with code ${code ?? 'unknown'}.`;
           }
           this.publicUrl = null;
           this.provider = 'none';
+          if (everHadUrl && !this.stoppedByUser) {
+            this.scheduleAutoReconnect('localhost-run');
+          }
         }
         void finish();
       });
 
       child.on('error', (err) => {
-        this.lastError = `SSH backup tunnel unavailable: ${err.message}`;
-        this.proc = null;
-        this.publicUrl = null;
-        this.provider = 'none';
+        if (this.proc === child) {
+          this.lastError = `SSH backup tunnel unavailable: ${err.message}`;
+          this.proc = null;
+          this.publicUrl = null;
+          this.provider = 'none';
+        }
         void finish();
       });
     });
@@ -376,14 +490,27 @@ export class TunnelManager {
       this.dnsWarning = undefined;
       return this.getStatus();
     }
-    this.publicUrl = trimmed;
-    this.provider = 'custom';
-    this.lastError = undefined;
-    this.dnsWarning = undefined;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Only http:// or https:// URLs are allowed.');
+      }
+      this.publicUrl = parsed.origin;
+      this.provider = 'custom';
+      this.lastError = undefined;
+      this.dnsWarning = undefined;
+    } catch {
+      this.publicUrl = null;
+      this.provider = 'none';
+      this.lastError = 'Invalid custom URL. Enter a valid http:// or https:// link (e.g. http://100.x.y.z:4000).';
+    }
     return this.getStatus();
   }
 
   stop(): void {
+    this.stoppedByUser = true;
+    this.reconnectAttempts = 0;
+    this.clearTimers();
     if (this.proc) {
       try {
         this.proc.kill();

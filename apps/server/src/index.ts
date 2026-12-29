@@ -104,6 +104,14 @@ function isSafeStreamOrSubUrl(url?: string): boolean {
 }
 
 async function main() {
+  // Prevent transient socket/stream errors from ever killing the host server silently
+  process.on('unhandledRejection', (reason) => {
+    console.error('[WLauncher] Unhandled promise rejection:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[WLauncher] Uncaught exception:', err);
+  });
+
   const app = Fastify({ logger: false });
   await app.register(cors, { origin: true, credentials: true });
   await app.register(multipart, {
@@ -125,8 +133,15 @@ async function main() {
   const mediaManager = new MediaManager(DATA_DIR);
   const tunnelManager = new TunnelManager(PORT);
   const catalogManager = new CatalogManager(DATA_DIR);
+  let safeDownloadDir = catalogManager.getConfigSummary().downloadDir;
+  try {
+    fs.mkdirSync(safeDownloadDir, { recursive: true });
+  } catch {
+    safeDownloadDir = path.join(DATA_DIR, 'torrents');
+    fs.mkdirSync(safeDownloadDir, { recursive: true });
+  }
   const torrentManager = new TorrentManager(
-    catalogManager.getConfigSummary().downloadDir,
+    safeDownloadDir,
     mediaManager.ffmpegPath,
     mediaManager.ffprobePath,
     PORT
@@ -168,8 +183,17 @@ async function main() {
     };
   });
 
-  // --- 1-Click Localhost Windows 11 In-Place App Updater (with live % progress + silent install + auto-relaunch) ---
-  const ALLOWED_UPDATE_URL_RE = /^https:\/\/github\.com\/Kuranayami\/WLauncher\/releases\/download\/[^\s"'<>]+\.exe$/i;
+  // --- 1-Click Localhost Windows 11 In-Place App Updater (strict URL validation, live % progress, silent install & relaunch) ---
+  function isValidTrustedUpdateUrl(raw: string): boolean {
+    try {
+      const u = new URL(raw);
+      if (u.origin !== 'https://github.com') return false;
+      if (u.search || u.hash || raw.includes('\\') || raw.includes('..') || /%2e/i.test(raw)) return false;
+      return /^\/Kuranayami\/WLauncher\/releases\/download\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.exe$/i.test(u.pathname);
+    } catch {
+      return false;
+    }
+  }
   let appUpdateState: {
     status: 'idle' | 'downloading' | 'installing' | 'error';
     progress: number;
@@ -194,7 +218,7 @@ async function main() {
     }
     const body = req.body as { url?: string };
     const url = String(body?.url || '').trim();
-    if (!ALLOWED_UPDATE_URL_RE.test(url)) {
+    if (!isValidTrustedUpdateUrl(url)) {
       return reply.code(400).send({ error: 'Invalid or untrusted update download URL.' });
     }
     if (appUpdateState.status === 'downloading' || appUpdateState.status === 'installing') {
@@ -206,7 +230,8 @@ async function main() {
     // Download & apply asynchronously while client polls /api/app/update-progress for live % updates
     void (async () => {
       const destExe = path.join(os.tmpdir(), 'WLauncher-update-setup.exe');
-      const helperCmd = path.join(os.tmpdir(), 'wlauncher-apply-update.cmd');
+      const helperPs1 = path.join(os.tmpdir(), 'wlauncher-apply-update.ps1');
+      let outStream: fs.WriteStream | null = null;
       try {
         try { fs.rmSync(destExe, { force: true }); } catch {}
 
@@ -222,14 +247,25 @@ async function main() {
         const totalBytes = Number(res.headers.get('content-length') || 0);
         const totalMB = totalBytes > 0 ? Number((totalBytes / (1024 * 1024)).toFixed(1)) : 0;
         let receivedBytes = 0;
-        const outStream = fs.createWriteStream(destExe);
+        outStream = fs.createWriteStream(destExe);
+        let writeErr: Error | null = null;
+        outStream.on('error', (e) => {
+          writeErr = e;
+        });
         const reader = res.body.getReader();
 
         while (true) {
+          if (writeErr) throw writeErr;
           const { done, value } = await reader.read();
           if (done) break;
           if (value) {
-            outStream.write(Buffer.from(value));
+            const ok = outStream.write(Buffer.from(value));
+            if (!ok) {
+              await new Promise<void>((resolve, reject) => {
+                outStream!.once('drain', resolve);
+                outStream!.once('error', reject);
+              });
+            }
             receivedBytes += value.byteLength;
             const pct = totalBytes > 0 ? Math.min(99, Math.max(1, Math.round((receivedBytes / totalBytes) * 100))) : 50;
             appUpdateState = {
@@ -242,10 +278,12 @@ async function main() {
           }
         }
         await new Promise<void>((resolve, reject) => {
-          outStream.on('finish', resolve);
-          outStream.on('error', reject);
-          outStream.end();
+          if (writeErr) return reject(writeErr);
+          outStream!.on('finish', resolve);
+          outStream!.on('error', reject);
+          outStream!.end();
         });
+        outStream = null;
 
         // Verify downloaded installer is a genuine PE executable (> 5 MB, starts with 'MZ')
         const stat = fs.statSync(destExe);
@@ -270,41 +308,59 @@ async function main() {
           message: 'Installing update & restarting WLauncher...',
         };
 
-        // Write self-deleting helper script: closes WLauncher + node to unlock files, runs silent NSIS in-place upgrade, then relaunches!
-        const safeExe = destExe.replace(/"/g, '');
+        // Pass paths safely via PowerShell script parameters (zero cmd metacharacter injection & works for MSI/custom install paths!)
         const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-        const installedExe = path.join(localAppData, 'WLauncher', 'wlauncher-desktop.exe').replace(/"/g, '');
-        const script = [
-          '@echo off',
-          'timeout /t 1 /nobreak >nul',
-          'taskkill /F /IM wlauncher-desktop.exe >nul 2>&1',
-          `taskkill /F /PID ${process.pid} >nul 2>&1`,
-          'timeout /t 2 /nobreak >nul',
-          `"${safeExe}" /S`,
-          'timeout /t 1 /nobreak >nul',
-          `if exist "${installedExe}" (`,
-          `  start "" "${installedExe}"`,
-          ') else (',
-          `  start "" "${safeExe}"`,
-          ')',
-          'del /f /q "%~f0" >nul 2>&1',
+        const installedExe =
+          process.env.WLAUNCHER_DESKTOP_EXE || path.join(localAppData, 'WLauncher', 'wlauncher-desktop.exe');
+        const psScript = [
+          'param([string]$SetupExe, [string]$AppExe, [int]$ServerPid)',
+          'Start-Sleep -Seconds 1',
+          'Get-Process -Name wlauncher-desktop -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue',
+          'Stop-Process -Id $ServerPid -Force -ErrorAction SilentlyContinue',
+          'Start-Sleep -Seconds 2',
+          '$p = Start-Process -FilePath $SetupExe -ArgumentList "/S" -PassThru -Wait',
+          'Start-Sleep -Seconds 1',
+          'if (Test-Path $AppExe) { Start-Process -FilePath $AppExe }',
+          'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue',
         ].join('\r\n');
-        fs.writeFileSync(helperCmd, script, 'utf-8');
+        fs.writeFileSync(helperPs1, psScript, 'utf-8');
 
         // Give client 600ms to read "Installing update & restarting..." before closing
         setTimeout(() => {
           tunnelManager.stop();
           hlsManager.destroy();
           torrentManager.destroy();
-          const child = spawn('cmd.exe', ['/C', helperCmd], {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-          });
+          const child = spawn(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-WindowStyle',
+              'Hidden',
+              '-File',
+              helperPs1,
+              '-SetupExe',
+              destExe,
+              '-AppExe',
+              installedExe,
+              '-ServerPid',
+              String(process.pid),
+            ],
+            {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+            }
+          );
           child.unref();
           setTimeout(() => process.exit(0), 250);
         }, 600);
       } catch (err) {
+        if (outStream) {
+          try { outStream.destroy(); } catch {}
+        }
+        try { fs.rmSync(destExe, { force: true }); } catch {}
         appUpdateState = {
           status: 'error',
           progress: 0,
@@ -390,12 +446,34 @@ async function main() {
     }
     const safeName = path.basename(file.filename).replace(/[^a-zA-Z0-9._ -]/g, '_');
     const targetPath = path.join(mediaManager.uploadDir, `${Date.now()}-${safeName}`);
-    await pipeline(file.file, fs.createWriteStream(targetPath));
-    const media = mediaManager.registerLocalVideo(targetPath, 'Upload');
-    return media;
+    try {
+      await pipeline(file.file, fs.createWriteStream(targetPath));
+      if (file.file.truncated) {
+        fs.rmSync(targetPath, { force: true });
+        return reply.code(413).send({ error: 'Video file exceeds 4 GB limit.' });
+      }
+      return mediaManager.registerLocalVideo(targetPath, 'Upload');
+    } catch (err) {
+      fs.rmSync(targetPath, { force: true });
+      return reply.code(400).send({ error: (err as Error).message });
+    }
   });
 
+  const uploadedSubFiles: string[] = [];
+  let subUploadWindowStart = Date.now();
+  let subUploadCountInWindow = 0;
+
   app.post('/api/subtitles/upload', async (req, reply) => {
+    const now = Date.now();
+    if (now - subUploadWindowStart > 60_000) {
+      subUploadWindowStart = now;
+      subUploadCountInWindow = 0;
+    }
+    if (!isLocalHostRequest(req.ip, req.headers) && subUploadCountInWindow >= 15) {
+      return reply.code(429).send({ error: 'Too many subtitle uploads. Try again in a minute.' });
+    }
+    subUploadCountInWindow += 1;
+
     const file = await req.file({ limits: { fileSize: MAX_SUBTITLE_UPLOAD_BYTES } });
     if (!file) {
       return reply.code(400).send({ error: 'No subtitle uploaded.' });
@@ -412,6 +490,13 @@ async function main() {
       if (file.file.truncated) {
         fs.rmSync(targetPath, { force: true });
         return reply.code(413).send({ error: 'Subtitle file exceeds 5 MB limit.' });
+      }
+      uploadedSubFiles.push(targetPath);
+      while (uploadedSubFiles.length > 50) {
+        const old = uploadedSubFiles.shift();
+        if (old) {
+          try { fs.rmSync(old, { force: true }); } catch {}
+        }
       }
       return mediaManager.registerLocalSubtitle(targetPath, safeName);
     } catch (err) {
@@ -450,6 +535,18 @@ async function main() {
       return reply.code(403).send({ error: 'Only the localhost host can update host settings.' });
     }
     const body = req.body as { tmdbApiKey?: string | null; downloadDir?: string };
+    // Validate & create downloadDir BEFORE persisting config.json so an invalid path can never brick startup!
+    if (body?.downloadDir && typeof body.downloadDir === 'string' && body.downloadDir.trim()) {
+      const candidate = path.resolve(body.downloadDir.trim());
+      try {
+        if (fs.existsSync(candidate) && !fs.statSync(candidate).isDirectory()) {
+          return reply.code(400).send({ error: 'Download path must be a folder, not a file.' });
+        }
+        fs.mkdirSync(candidate, { recursive: true });
+      } catch (err) {
+        return reply.code(400).send({ error: `Cannot use download directory: ${(err as Error).message}` });
+      }
+    }
     const updated = catalogManager.updateConfig(body ?? {});
     torrentManager.setDownloadDir(updated.downloadDir);
     return updated;
@@ -505,7 +602,9 @@ async function main() {
     if (!body?.item?.id || typeof body.item.id !== 'string' || typeof body.item.title !== 'string') {
       return reply.code(400).send({ error: 'Valid catalog item required.' });
     }
-    if (catalogManager.listWatchlist().length >= 500) {
+    const existingList = catalogManager.listWatchlist();
+    const isExisting = existingList.some((w) => w.item.id === body.item.id);
+    if (!isExisting && existingList.length >= 500) {
       return reply.code(400).send({ error: 'Watchlist limit reached (500 items).' });
     }
     return catalogManager.upsertWatchlist(body.item, body.status ?? 'watching', body.watchedEpisodes ?? 0);
@@ -516,7 +615,7 @@ async function main() {
       return reply.code(403).send({ error: 'Only the localhost host can remove watchlist entries.' });
     }
     const { id } = req.params as { id: string };
-    return { removed: catalogManager.removeWatchlist(decodeURIComponent(id)) };
+    return { removed: catalogManager.removeWatchlist(id) };
   });
 
   // --- Torrent Browser & Indexer Providers API ---
@@ -599,7 +698,10 @@ async function main() {
     }
   });
 
-  app.get('/api/torrents/search', async (req) => {
+  app.get('/api/torrents/search', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the localhost host can search torrent indexers.' });
+    }
     const query = req.query as { q?: string; providerId?: string };
     return providerManager.searchAll(query.q || '', query.providerId || undefined);
   });
@@ -634,9 +736,12 @@ async function main() {
     }
     try {
       if (req.isMultipart()) {
-        const file = await req.file();
+        const file = await req.file({ limits: { fileSize: 10 * 1024 * 1024 } });
         if (!file) return reply.code(400).send({ error: 'No .torrent file uploaded.' });
         const buf = await file.toBuffer();
+        if (file.file.truncated) {
+          return reply.code(413).send({ error: '.torrent file exceeds 10 MB limit.' });
+        }
         return await torrentManager.addTorrent(buf);
       }
       const body = req.body as { magnet?: string };
@@ -665,6 +770,8 @@ async function main() {
     }
     const { infoHash } = req.params as { infoHash: string };
     const query = req.query as { deleteFiles?: string };
+    // Release any open HLS FFmpeg file handles on Windows before deleting torrent files
+    hlsManager.destroyBySourcePrefix(`torrent:${infoHash.toLowerCase()}:`);
     const removed = await torrentManager.removeTorrent(infoHash, query.deleteFiles === '1');
     return { removed };
   });
@@ -760,7 +867,10 @@ async function main() {
 
   // --- Tunnel / Share Link API ---
 
-  app.get('/api/tunnel/status', async () => tunnelManager.getStatus());
+  app.get('/api/tunnel/status', async (req) => {
+    const query = req.query as { room?: string };
+    return tunnelManager.getStatus(query?.room?.trim() || undefined);
+  });
 
   app.post('/api/tunnel/start', async (req, reply) => {
     if (!isLocalHostRequest(req.ip, req.headers)) {
@@ -935,6 +1045,7 @@ async function main() {
   // --- Socket.IO Real-Time Sync, Chat & WebRTC Signaling ---
 
   const io = new SocketIOServer<ClientToServerEvents, ServerToClientEvents>(app.server, {
+    serveClient: false, // Prevents ESM bundle ReferenceError (__dirname) on /socket.io/socket.io.js!
     cors: { origin: true, credentials: true },
     pingTimeout: 60000,
     pingInterval: 20000,
@@ -951,23 +1062,33 @@ async function main() {
     );
 
     socket.on('clock:ping', (clientSentMs, cb) => {
-      cb(Date.now(), clientSentMs);
+      if (typeof cb === 'function') cb(Date.now(), Number(clientSentMs) || 0);
     });
 
     socket.on('rooms:list', (cb) => {
-      cb(roomManager.listSummaries());
+      if (typeof cb === 'function') cb(roomManager.listSummaries());
     });
 
     socket.on('room:create', (req, cb) => {
+      const ack = typeof cb === 'function' ? cb : () => {};
+      if (!req || typeof req !== 'object' || typeof req.name !== 'string') {
+        ack({ ok: false, error: 'Invalid room create request.' });
+        return;
+      }
       const res = roomManager.createRoom(req, socket.id);
       if (res.ok) broadcastRoomSummaries();
-      cb(res);
+      ack(res);
     });
 
     socket.on('room:delete', (roomId, cb) => {
+      const ack = typeof cb === 'function' ? cb : () => {};
+      if (typeof roomId !== 'string' || !roomId) {
+        ack({ ok: false, error: 'Invalid room ID.' });
+        return;
+      }
       const res = roomManager.deleteRoom(socket.id, roomId, isLocalClient);
       if (!res.ok) {
-        cb({ ok: false, error: res.error });
+        ack({ ok: false, error: res.error });
         return;
       }
       io.to(roomId).emit('room:deleted', { roomId, fallbackRoomId: res.fallbackRoomId });
@@ -975,13 +1096,18 @@ async function main() {
         io.sockets.sockets.get(sid)?.leave(roomId);
       }
       broadcastRoomSummaries();
-      cb({ ok: true });
+      ack({ ok: true });
     });
 
     socket.on('profile:update', (req, cb) => {
+      const ack = typeof cb === 'function' ? cb : () => {};
+      if (!req || typeof req !== 'object' || typeof req.name !== 'string') {
+        ack({ ok: false, error: 'Invalid profile update.' });
+        return;
+      }
       const res = roomManager.updateMemberProfile(socket.id, req.name, req.avatarColor, req.avatarUrl);
       if (!res.ok) {
-        cb({ ok: false, error: res.error });
+        ack({ ok: false, error: res.error });
         return;
       }
       if (res.roomId && res.members) {
@@ -990,10 +1116,15 @@ async function main() {
           io.to(res.roomId).emit('chat:message', res.systemMessage);
         }
       }
-      cb({ ok: true, name: res.name, avatarColor: res.avatarColor, avatarUrl: res.avatarUrl });
+      ack({ ok: true, name: res.name, avatarColor: res.avatarColor, avatarUrl: res.avatarUrl });
     });
 
     socket.on('room:join', (req, cb) => {
+      const ack = typeof cb === 'function' ? cb : () => {};
+      if (!req || typeof req !== 'object' || typeof req.roomId !== 'string' || typeof req.name !== 'string') {
+        ack({ ok: false, error: 'Invalid join request.' });
+        return;
+      }
       const prevRoomId = roomManager.getRoomIdForSocket(socket.id);
       const result = roomManager.joinRoom(
         socket.id,
@@ -1006,7 +1137,7 @@ async function main() {
       );
 
       if (!result.ok || !result.room) {
-        cb({ ok: false, error: result.error });
+        ack({ ok: false, error: result.error });
         return;
       }
 
@@ -1026,7 +1157,7 @@ async function main() {
       }
       broadcastRoomSummaries();
 
-      cb({
+      ack({
         ok: true,
         selfId: socket.id,
         room: result.room,
@@ -1034,11 +1165,16 @@ async function main() {
       });
     });
 
-    socket.on('room:leave', (roomId) => {
+    socket.on('room:leave', () => {
       const left = roomManager.leaveRoom(socket.id);
-      socket.leave(roomId);
+      if (left.roomId) {
+        socket.leave(left.roomId);
+      }
       if (left.roomId && left.members) {
         io.to(left.roomId).emit('room:members', left.members);
+        if (left.playback) {
+          io.to(left.roomId).emit('playback:sync', left.playback, Date.now());
+        }
         if (left.wasInCall) {
           io.to(left.roomId).emit('webrtc:peer-left', { peerId: socket.id });
         }
@@ -1050,6 +1186,7 @@ async function main() {
     });
 
     socket.on('room:settings', (req) => {
+      if (!req || typeof req !== 'object' || typeof req.roomId !== 'string') return;
       const updated = roomManager.updateSettings(socket.id, req);
       if (updated) {
         io.to(req.roomId).emit('room:state', updated, Date.now());
@@ -1058,6 +1195,7 @@ async function main() {
     });
 
     socket.on('playback:command', (cmd) => {
+      if (!cmd || typeof cmd !== 'object' || typeof cmd.roomId !== 'string') return;
       const res = roomManager.handlePlaybackCommand(socket.id, cmd);
       if (res.error) {
         socket.emit('room:error', res.error);
@@ -1071,8 +1209,10 @@ async function main() {
       }
     });
 
-    socket.on('playback:buffering', ({ roomId, isBuffering, bufferProgress, readyToPlay }) => {
-      const res = roomManager.setBuffering(socket.id, roomId, isBuffering, bufferProgress, readyToPlay);
+    socket.on('playback:buffering', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string') return;
+      const { roomId, isBuffering, bufferProgress, readyToPlay } = payload;
+      const res = roomManager.setBuffering(socket.id, roomId, Boolean(isBuffering), bufferProgress, readyToPlay);
       if (res.members) {
         io.to(roomId).emit('room:members', res.members);
       }
@@ -1081,7 +1221,9 @@ async function main() {
       }
     });
 
-    socket.on('media:set', ({ roomId, media }) => {
+    socket.on('media:set', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string' || !payload.media) return;
+      const { roomId, media } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       if (!isSafeStreamOrSubUrl(media?.streamUrl)) {
         socket.emit('room:error', 'Invalid stream URL scheme.');
@@ -1097,6 +1239,9 @@ async function main() {
         currentMedia: res.currentMedia ?? null,
         queue: res.queue ?? [],
       });
+      if (res.members) {
+        io.to(roomId).emit('room:members', res.members);
+      }
       if (res.playback) {
         io.to(roomId).emit('playback:sync', res.playback, Date.now());
       }
@@ -1106,7 +1251,9 @@ async function main() {
       broadcastRoomSummaries();
     });
 
-    socket.on('media:queue:add', ({ roomId, media }) => {
+    socket.on('media:queue:add', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string' || !payload.media) return;
+      const { roomId, media } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       if (!isSafeStreamOrSubUrl(media?.streamUrl)) {
         socket.emit('room:error', 'Invalid stream URL scheme.');
@@ -1122,13 +1269,18 @@ async function main() {
         currentMedia: res.currentMedia ?? null,
         queue: res.queue ?? [],
       });
+      if (res.members) {
+        io.to(roomId).emit('room:members', res.members);
+      }
       if (res.playback) {
         io.to(roomId).emit('playback:sync', res.playback, Date.now());
       }
       broadcastRoomSummaries();
     });
 
-    socket.on('media:queue:remove', ({ roomId, mediaId }) => {
+    socket.on('media:queue:remove', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string' || typeof payload.mediaId !== 'string') return;
+      const { roomId, mediaId } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const res = roomManager.removeFromQueue(socket.id, roomId, mediaId);
       if (res.queue !== undefined) {
@@ -1139,14 +1291,19 @@ async function main() {
       }
     });
 
-    socket.on('media:queue:next', ({ roomId }) => {
+    socket.on('media:queue:next', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string') return;
+      const { roomId, expectedMediaId } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
-      const res = roomManager.playNextInQueue(socket.id, roomId);
+      const res = roomManager.playNextInQueue(socket.id, roomId, expectedMediaId);
       if (res.queue !== undefined) {
         io.to(roomId).emit('media:updated', {
           currentMedia: res.currentMedia ?? null,
           queue: res.queue,
         });
+        if (res.members) {
+          io.to(roomId).emit('room:members', res.members);
+        }
         if (res.playback) {
           io.to(roomId).emit('playback:sync', res.playback, Date.now());
         }
@@ -1157,7 +1314,9 @@ async function main() {
       }
     });
 
-    socket.on('media:subtitle:add', ({ roomId, subtitle }) => {
+    socket.on('media:subtitle:add', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string' || !payload.subtitle) return;
+      const { roomId, subtitle } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       if (!isSafeStreamOrSubUrl(subtitle?.url)) {
         socket.emit('room:error', 'Invalid subtitle URL.');
@@ -1172,7 +1331,9 @@ async function main() {
       }
     });
 
-    socket.on('chat:send', ({ roomId, text, videoTimeSec }) => {
+    socket.on('chat:send', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string' || typeof payload.text !== 'string') return;
+      const { roomId, text, videoTimeSec } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const msg = roomManager.addChatMessage(socket.id, roomId, text, videoTimeSec);
       if (msg) {
@@ -1180,7 +1341,9 @@ async function main() {
       }
     });
 
-    socket.on('reaction:send', ({ roomId, emoji }) => {
+    socket.on('reaction:send', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.roomId !== 'string' || typeof payload.emoji !== 'string') return;
+      const { roomId, emoji } = payload;
       if (roomManager.getRoomIdForSocket(socket.id) !== roomId) return;
       const reaction = roomManager.createReaction(socket.id, roomId, emoji);
       if (reaction) {
@@ -1189,6 +1352,7 @@ async function main() {
     });
 
     socket.on('call:state', (state) => {
+      if (!state || typeof state !== 'object' || typeof state.roomId !== 'string') return;
       if (roomManager.getRoomIdForSocket(socket.id) !== state.roomId) return;
       const res = roomManager.updateCallState(socket.id, state);
       if (res.members) {
@@ -1208,25 +1372,31 @@ async function main() {
       return Boolean(myRoom && myRoom === targetRoom);
     };
 
-    socket.on('webrtc:offer', ({ targetPeerId, sdp }) => {
-      if (!isSameRoomPeer(targetPeerId)) return;
-      io.to(targetPeerId).emit('webrtc:offer', { fromPeerId: socket.id, sdp });
+    socket.on('webrtc:offer', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.targetPeerId !== 'string') return;
+      if (!isSameRoomPeer(payload.targetPeerId)) return;
+      io.to(payload.targetPeerId).emit('webrtc:offer', { fromPeerId: socket.id, sdp: payload.sdp });
     });
 
-    socket.on('webrtc:answer', ({ targetPeerId, sdp }) => {
-      if (!isSameRoomPeer(targetPeerId)) return;
-      io.to(targetPeerId).emit('webrtc:answer', { fromPeerId: socket.id, sdp });
+    socket.on('webrtc:answer', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.targetPeerId !== 'string') return;
+      if (!isSameRoomPeer(payload.targetPeerId)) return;
+      io.to(payload.targetPeerId).emit('webrtc:answer', { fromPeerId: socket.id, sdp: payload.sdp });
     });
 
-    socket.on('webrtc:ice', ({ targetPeerId, candidate }) => {
-      if (!isSameRoomPeer(targetPeerId)) return;
-      io.to(targetPeerId).emit('webrtc:ice', { fromPeerId: socket.id, candidate });
+    socket.on('webrtc:ice', (payload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.targetPeerId !== 'string') return;
+      if (!isSameRoomPeer(payload.targetPeerId)) return;
+      io.to(payload.targetPeerId).emit('webrtc:ice', { fromPeerId: socket.id, candidate: payload.candidate });
     });
 
     socket.on('disconnect', () => {
       const left = roomManager.leaveRoom(socket.id);
       if (left.roomId && left.members) {
         io.to(left.roomId).emit('room:members', left.members);
+        if (left.playback) {
+          io.to(left.roomId).emit('playback:sync', left.playback, Date.now());
+        }
         io.to(left.roomId).emit('webrtc:peer-left', { peerId: socket.id });
         if (left.systemMessage) {
           io.to(left.roomId).emit('chat:message', left.systemMessage);

@@ -197,6 +197,19 @@ export default function App() {
     if (connected) refreshWatchlist();
   }, [connected, refreshWatchlist]);
 
+  // Exit auto-rejoin splash promptly if host link fails or times out
+  useEffect(() => {
+    if (!autoRejoining || room) return;
+    if (connectionError) {
+      setAutoRejoining(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!connected) setAutoRejoining(false);
+    }, 6500);
+    return () => window.clearTimeout(timer);
+  }, [autoRejoining, room, connected, connectionError]);
+
   // Perform automatic rejoin once socket connects
   useEffect(() => {
     if (!shouldAutoRejoin || !connected || room || autoRejoinAttemptedRef.current || !autoRejoinRoomId) {
@@ -251,9 +264,11 @@ export default function App() {
   };
 
   const handleSwitchRoom = async (nextRoomId: string, passcode?: string) => {
+    // Leave active WebRTC call BEFORE switching rooms so call:state emits to the old room cleanly
+    if (rtc.inCall) rtc.leaveCall();
+    setSeekTrigger(null);
     const res = await joinRoom(nextRoomId, profile, passcode);
     if (res.ok) {
-      if (rtc.inCall) rtc.leaveCall();
       saveSession({ roomId: nextRoomId, passcode, activeNav });
     }
     return res;
@@ -261,6 +276,7 @@ export default function App() {
 
   const handleLeaveRoom = () => {
     if (rtc.inCall) rtc.leaveCall();
+    setSeekTrigger(null);
     saveSession(null);
     leaveRoom();
     try {
@@ -333,6 +349,16 @@ export default function App() {
             Switch Account or Room Instead
           </button>
         </div>
+        <Suspense fallback={null}>
+          {themeModalOpen && (
+            <ThemePickerModal
+              open={themeModalOpen}
+              activeThemeId={activeThemeId}
+              onSelectTheme={handleSelectTheme}
+              onClose={() => setThemeModalOpen(false)}
+            />
+          )}
+        </Suspense>
       </div>
     );
   }
@@ -701,98 +727,68 @@ export default function App() {
             )}
           </Suspense>
 
-          {/* Keep Watch Room theater + WebRTC call mounted even while browsing Discover/Torrents */}
+          {/* Keep Watch Room theater + WebRTC call mounted persistently across Nav & Theater/Call-Grid switches */}
           <div className={activeNav === 'watch' ? 'flex-1 flex flex-col min-w-0 min-h-0' : 'hidden'}>
-            {stageMode === 'cinema' ? (
-              <>
-                <div className="flex-1 min-h-0 relative">
-                  <SyncedPlayer
-                    serverUrl={serverUrl}
-                    media={room.currentMedia}
-                    members={room.members}
-                    queueCount={room.queue.length}
-                    playback={room.playback}
-                    clockOffsetMs={clockOffsetMs}
-                    canControl={canControl}
-                    someoneSpeaking={rtc.someoneSpeaking}
-                    voiceDucking={voiceDucking}
-                    ffmpegAvailable={Boolean(serverInfo?.ffmpegAvailable)}
-                    reactions={reactions}
-                    onCommand={sendPlaybackCommand}
-                    onBufferingChange={setBuffering}
-                    onOpenMediaPicker={() => setMediaPickerOpen(true)}
-                    onSwitchMedia={(nextMedia) => setMedia(nextMedia)}
-                    onBrowseEpisode={(showTitle, season, episode) => {
-                      setTorrentContextTitle(showTitle);
-                      setTorrentContextSeason(season ?? null);
-                      setTorrentContextEpisode(episode ?? null);
-                      setActiveNav('torrents');
-                    }}
-                    userName={profile.name || 'Host'}
-                    onNextInQueue={playNextInQueue}
-                    onAddSubtitle={addSubtitle}
-                    onSendReaction={sendReaction}
-                    cinemaFocus={cinemaFocus}
-                    onToggleCinemaFocus={toggleCinemaFocus}
-                    seekTriggerSec={seekTrigger}
-                  />
-                </div>
+            <div className={stageMode === 'cinema' ? 'flex-1 min-h-0 relative' : 'hidden'}>
+              <SyncedPlayer
+                serverUrl={serverUrl}
+                media={room.currentMedia}
+                members={room.members}
+                queueCount={room.queue.length}
+                playback={room.playback}
+                clockOffsetMs={clockOffsetMs}
+                canControl={canControl}
+                someoneSpeaking={rtc.someoneSpeaking}
+                voiceDucking={voiceDucking}
+                ffmpegAvailable={Boolean(serverInfo?.ffmpegAvailable)}
+                reactions={reactions}
+                onCommand={sendPlaybackCommand}
+                onBufferingChange={setBuffering}
+                onOpenMediaPicker={() => setMediaPickerOpen(true)}
+                onSwitchMedia={(nextMedia) => setMedia(nextMedia)}
+                onBrowseEpisode={(showTitle, season, episode) => {
+                  setTorrentContextTitle(showTitle);
+                  setTorrentContextSeason(season ?? null);
+                  setTorrentContextEpisode(episode ?? null);
+                  setActiveNav('torrents');
+                }}
+                userName={profile.name || 'Host'}
+                onNextInQueue={playNextInQueue}
+                onAddSubtitle={addSubtitle}
+                onSendReaction={sendReaction}
+                cinemaFocus={cinemaFocus}
+                onToggleCinemaFocus={toggleCinemaFocus}
+                seekTriggerSec={seekTrigger}
+                onSeekTriggerConsumed={() => setSeekTrigger(null)}
+              />
+            </div>
 
-                <div className="shrink-0">
-                  <VideoCallPanel
-                    mode="strip"
-                    selfId={selfId}
-                    members={room.members}
-                    inCall={rtc.inCall}
-                    audioMuted={rtc.audioMuted}
-                    videoEnabled={rtc.videoEnabled}
-                    screenSharing={rtc.screenSharing}
-                    deafened={rtc.deafened}
-                    voiceDucking={voiceDucking}
-                    callError={rtc.callError}
-                    localStream={rtc.localStream}
-                    remoteStreams={rtc.remoteStreams}
-                    speakingPeers={rtc.speakingPeers}
-                    peerStates={rtc.peerStates}
-                    onJoinCall={(withVideo) => void rtc.joinCall(withVideo)}
-                    onLeaveCall={rtc.leaveCall}
-                    onRetryCalls={rtc.retryCalls}
-                    onToggleMute={rtc.toggleMute}
-                    onToggleVideo={() => void rtc.toggleVideo()}
-                    onToggleScreenShare={() => void rtc.toggleScreenShare()}
-                    onToggleDeafen={() => rtc.setDeafened((d) => !d)}
-                    onToggleVoiceDucking={() => setVoiceDucking((v) => !v)}
-                  />
-                </div>
-              </>
-            ) : (
-              <div className="flex-1 min-h-0">
-                <VideoCallPanel
-                  mode="grid"
-                  selfId={selfId}
-                  members={room.members}
-                  inCall={rtc.inCall}
-                  audioMuted={rtc.audioMuted}
-                  videoEnabled={rtc.videoEnabled}
-                  screenSharing={rtc.screenSharing}
-                  deafened={rtc.deafened}
-                  voiceDucking={voiceDucking}
-                  callError={rtc.callError}
-                  localStream={rtc.localStream}
-                  remoteStreams={rtc.remoteStreams}
-                  speakingPeers={rtc.speakingPeers}
-                  peerStates={rtc.peerStates}
-                  onJoinCall={(withVideo) => void rtc.joinCall(withVideo)}
-                  onLeaveCall={rtc.leaveCall}
-                  onRetryCalls={rtc.retryCalls}
-                  onToggleMute={rtc.toggleMute}
-                  onToggleVideo={() => void rtc.toggleVideo()}
-                  onToggleScreenShare={() => void rtc.toggleScreenShare()}
-                  onToggleDeafen={() => rtc.setDeafened((d) => !d)}
-                  onToggleVoiceDucking={() => setVoiceDucking((v) => !v)}
-                />
-              </div>
-            )}
+            <div className={stageMode === 'cinema' ? 'shrink-0' : 'flex-1 min-h-0'}>
+              <VideoCallPanel
+                mode={stageMode === 'cinema' ? 'strip' : 'grid'}
+                selfId={selfId}
+                members={room.members}
+                inCall={rtc.inCall}
+                audioMuted={rtc.audioMuted}
+                videoEnabled={rtc.videoEnabled}
+                screenSharing={rtc.screenSharing}
+                deafened={rtc.deafened}
+                voiceDucking={voiceDucking}
+                callError={rtc.callError}
+                localStream={rtc.localStream}
+                remoteStreams={rtc.remoteStreams}
+                speakingPeers={rtc.speakingPeers}
+                peerStates={rtc.peerStates}
+                onJoinCall={(withVideo) => void rtc.joinCall(withVideo)}
+                onLeaveCall={rtc.leaveCall}
+                onRetryCalls={rtc.retryCalls}
+                onToggleMute={rtc.toggleMute}
+                onToggleVideo={() => void rtc.toggleVideo()}
+                onToggleScreenShare={() => void rtc.toggleScreenShare()}
+                onToggleDeafen={() => rtc.setDeafened((d) => !d)}
+                onToggleVoiceDucking={() => setVoiceDucking((v) => !v)}
+              />
+            </div>
           </div>
         </main>
 

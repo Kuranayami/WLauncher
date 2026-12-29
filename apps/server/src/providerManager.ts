@@ -64,11 +64,19 @@ function detectAudioTag(title: string): TorrentAudioTag {
 function decodeXmlEntities(str: string): string {
   return str
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _;
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : _;
+    })
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
     .trim();
 }
 
@@ -86,10 +94,15 @@ function extractAttr(xml: string, tag: string, attr: string): string | undefined
 
 function parseTorznabAttrs(itemXml: string): Record<string, string> {
   const attrs: Record<string, string> = {};
-  const re = /<(?:torznab|newznab):attr\s+[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["'][^>]*\/?>/gi;
+  const tagRe = /<(?:torznab|newznab):attr\s+([^>]+)\/?>/gi;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(itemXml)) !== null) {
-    attrs[m[1].toLowerCase()] = decodeXmlEntities(m[2]);
+  while ((m = tagRe.exec(itemXml)) !== null) {
+    const body = m[1];
+    const nameMatch = body.match(/\bname=["']([^"']+)["']/i);
+    const valMatch = body.match(/\bvalue=["']([^"']*)["']/i);
+    if (nameMatch && valMatch) {
+      attrs[nameMatch[1].toLowerCase()] = decodeXmlEntities(valMatch[1]);
+    }
   }
   return attrs;
 }
@@ -145,18 +158,13 @@ function parseRssOrTorznabXml(
 
     const sizeBytes =
       Number(attrs['size'] || extractTag(block, 'size') || enclosureLength || 0) || undefined;
-    const seeders =
-      attrs['seeders'] !== undefined
-        ? Number(attrs['seeders'])
-        : extractTag(block, 'nyaa:seeders') !== undefined
-          ? Number(extractTag(block, 'nyaa:seeders'))
-          : undefined;
-    const leechers =
-      attrs['peers'] !== undefined
-        ? Number(attrs['peers'])
-        : attrs['leechers'] !== undefined
-          ? Number(attrs['leechers'])
-          : undefined;
+    const parseOptNum = (raw?: string): number | undefined => {
+      if (raw === undefined || raw.trim() === '') return undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const seeders = parseOptNum(attrs['seeders']) ?? parseOptNum(extractTag(block, 'nyaa:seeders'));
+    const leechers = parseOptNum(attrs['peers']) ?? parseOptNum(attrs['leechers']);
 
     const epMeta = parseEpisodeMeta(title);
 
@@ -249,7 +257,14 @@ export class ProviderManager {
     const name = input.name?.trim();
     const url = input.url?.trim();
     if (!name || name.length < 2) throw new Error('Provider name is required.');
-    if (!url || !/^https?:\/\//i.test(url)) throw new Error('A valid http:// or https:// URL is required.');
+    try {
+      const parsed = new URL(url || '');
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('bad protocol');
+      }
+    } catch {
+      throw new Error('A valid http:// or https:// URL is required.');
+    }
 
     const created: StoredProvider = {
       id: `prov-${crypto.randomBytes(4).toString('hex')}`,
