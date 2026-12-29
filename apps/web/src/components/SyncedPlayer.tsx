@@ -1662,12 +1662,12 @@ export function SyncedPlayer({
             </button>
           )}
 
-          {/* Click-to-unmute / resume overlay when browser blocks autoplay */}
-          {autoplayBlocked && (
+          {/* Click-to-unmute / resume overlay when browser blocks autoplay (hidden while seeking) */}
+          {autoplayBlocked && !isSeekingStream && (
             <button
               type="button"
               onClick={togglePlay}
-              className="absolute inset-0 m-auto w-fit h-fit px-6 py-3.5 rounded-2xl bg-violet-600/95 hover:bg-violet-500 text-white font-semibold text-sm shadow-2xl flex items-center gap-2.5 backdrop-blur cursor-pointer"
+              className="wl-animate-modal absolute inset-0 m-auto w-fit h-fit z-20 px-6 py-3.5 rounded-2xl wl-btn-accent font-bold text-sm shadow-2xl flex items-center gap-2.5 cursor-pointer"
             >
               <Play className="w-5 h-5 fill-current" />
               Click to Sync &amp; Resume Playback

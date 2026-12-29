@@ -498,6 +498,14 @@ export default function App() {
         </div>
       </header>
 
+      {/* Reconnecting Banner if socket briefly drops over tunnel */}
+      {!connected && (
+        <div className="px-4 py-1.5 bg-amber-500/20 border-b border-amber-500/40 text-xs text-amber-200 flex items-center justify-center gap-2 shrink-0">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          Reconnecting to host room...
+        </div>
+      )}
+
       {/* Error Toast Banner */}
       {errorBanner && (
         <div className="px-4 py-2 bg-rose-500/20 border-b border-rose-500/40 text-xs text-rose-200 flex items-center justify-center gap-2 shrink-0">

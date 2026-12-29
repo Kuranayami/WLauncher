@@ -688,6 +688,8 @@ async function main() {
 
   const io = new SocketIOServer<ClientToServerEvents, ServerToClientEvents>(app.server, {
     cors: { origin: true, credentials: true },
+    pingTimeout: 60000,
+    pingInterval: 20000,
   });
 
   const broadcastRoomSummaries = () => {
