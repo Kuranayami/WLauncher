@@ -56,9 +56,12 @@ public class MainActivity extends BridgeActivity {
         applySystemBarMode(getResources().getConfiguration().orientation);
 
         // Allow synced video playback without blocking autoplay gesture prompts
+        // and allow content:// photo picker URIs for profile avatar selection
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebSettings settings = this.bridge.getWebView().getSettings();
             settings.setMediaPlaybackRequiresUserGesture(false);
+            settings.setAllowContentAccess(true);
+            settings.setAllowFileAccess(true);
         }
 
         // Request Camera & Microphone permissions smoothly for WebRTC calls & QR scanning

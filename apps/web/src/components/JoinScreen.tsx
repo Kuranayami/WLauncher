@@ -340,7 +340,7 @@ export function JoinScreen({
                 <input
                   ref={avatarFileInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif,image/*"
+                  accept="image/*"
                   className="hidden"
                   onChange={(e) => void handleAvatarFile(e.target.files?.[0])}
                 />

@@ -99,7 +99,7 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
           const f = e.dataTransfer.files?.[0];
           if (f) void handleFileSelected(f);
         }}
-        className="w-full max-w-md wl-bg-panel border rounded-3xl shadow-2xl overflow-hidden wl-animate-modal"
+        className="w-full max-w-md max-h-[90vh] overflow-y-auto wl-bg-panel border rounded-3xl shadow-2xl wl-animate-modal"
       >
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2.5">
@@ -170,7 +170,7 @@ export function ProfileModal({ open, profile, onSave, onClose }: ProfileModalPro
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif,image/*"
+                accept="image/*"
                 className="hidden"
                 onChange={(e) => void handleFileSelected(e.target.files?.[0])}
               />
