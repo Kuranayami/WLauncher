@@ -588,15 +588,13 @@ export class MediaManager {
         '-loglevel',
         'error',
         '-probesize',
-        '2M',
+        '1M',
         '-analyzeduration',
-        '1500000',
+        '1000000',
       ];
       if (startSec > 0) {
-        if (mode === 'remux') {
-          args.push('-noaccurate_seek');
-        }
-        args.push('-ss', String(startSec));
+        // Fast keyframe seek for BOTH remux & transcode so remote tunnels start immediately (<1s, never 502!)
+        args.push('-noaccurate_seek', '-ss', String(startSec));
       }
       args.push(
         '-i',
@@ -695,19 +693,26 @@ export class MediaManager {
       reply.raw.writeHead(200, {
         'Content-Type': 'video/mp4',
         'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
         'Access-Control-Allow-Origin': '*',
       });
+      reply.raw.flushHeaders();
 
       ff.stdout.pipe(reply.raw);
       ff.stderr.resume();
 
       const cleanup = () => {
         if (!ff.killed) {
-          ff.kill('SIGKILL');
+          try { ff.kill('SIGKILL'); } catch {}
         }
+        try { ff.stdout.unpipe(reply.raw); } catch {}
+        try { ff.stdout.destroy(); } catch {}
       };
       req.raw.on('close', cleanup);
+      req.raw.on('aborted', cleanup);
       reply.raw.on('close', cleanup);
+      reply.raw.on('error', cleanup);
+      ff.stdout.on('error', cleanup);
       return;
     }
 

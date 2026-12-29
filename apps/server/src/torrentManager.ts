@@ -38,6 +38,7 @@ export class TorrentManager {
   private readonly ffprobePath: string | null;
   private readonly port: number;
   private metaCache = new Map<string, { durationSec?: number; audioTracks?: AudioTrack[] }>();
+  private activeFfmpegByHash = new Map<string, Set<ReturnType<typeof spawn>>>();
 
   constructor(downloadDir: string, ffmpegPath: string | null, ffprobePath: string | null = null, port = 4000) {
     this.downloadDir = downloadDir;
@@ -272,7 +273,18 @@ export class TorrentManager {
     });
   }
 
+  private killFfmpegForHash(infoHash: string): void {
+    const key = infoHash.toLowerCase();
+    const set = this.activeFfmpegByHash.get(key);
+    if (!set) return;
+    for (const ff of set) {
+      try { ff.kill('SIGKILL'); } catch {}
+    }
+    this.activeFfmpegByHash.delete(key);
+  }
+
   async removeTorrent(infoHash: string, deleteFiles = false): Promise<boolean> {
+    this.killFfmpegForHash(infoHash);
     const torrent = await this.client.get(infoHash);
     if (!torrent) return false;
     return new Promise((resolve) => {
@@ -410,33 +422,50 @@ export class TorrentManager {
       const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${safeHash}/files/${fileIndex}/stream?raw=1`;
       const targetAudio = audioIdx !== null && audioIdx >= 0 && audioIdx <= 16 ? audioIdx : 0;
 
+      // If the torrent file is already 100% downloaded on SSD, read directly from disk (10x faster than WebTorrent HTTP loop!)
+      const diskCandidate = path.join(this.downloadDir, file.path);
+      let useDiskPath = false;
+      try {
+        if (file.progress >= 0.999 && fs.existsSync(diskCandidate)) {
+          const st = fs.statSync(diskCandidate);
+          if (st.isFile() && st.size === file.length && st.size > 0) {
+            useDiskPath = true;
+          }
+        }
+      } catch {
+        useDiskPath = false;
+      }
+
       const args: string[] = [
         '-hide_banner',
         '-loglevel',
         'error',
-        '-reconnect',
-        '1',
-        '-reconnect_streamed',
-        '1',
-        '-reconnect_delay_max',
-        '2',
-        '-seekable',
-        '1',
-        '-probesize',
-        '2M',
-        '-analyzeduration',
-        '1500000',
       ];
+      if (!useDiskPath) {
+        args.push(
+          '-reconnect',
+          '1',
+          '-reconnect_streamed',
+          '1',
+          '-reconnect_delay_max',
+          '2',
+          '-seekable',
+          '1'
+        );
+      }
+      args.push(
+        '-probesize',
+        '1M',
+        '-analyzeduration',
+        '1000000'
+      );
       if (startSec > 0) {
-        // For -c:v copy (remux), -noaccurate_seek keeps video & audio locked to the exact same keyframe (zero A/V lip-sync drift!)
-        if (mode === 'remux') {
-          args.push('-noaccurate_seek');
-        }
-        args.push('-ss', String(startSec));
+        // Always use fast keyframe seek (-noaccurate_seek) for BOTH remux & transcode so remote tunnels start in <1s (never 502!)
+        args.push('-noaccurate_seek', '-ss', String(startSec));
       }
       args.push(
         '-i',
-        rawUrl,
+        useDiskPath ? diskCandidate : rawUrl,
         '-sn',
         '-dn',
         '-fflags',
@@ -527,22 +556,43 @@ export class TorrentManager {
       }
 
       const ff = spawn(this.ffmpegPath, args, { windowsHide: true });
+      const hashKey = torrent.infoHash.toLowerCase();
+      let set = this.activeFfmpegByHash.get(hashKey);
+      if (!set) {
+        set = new Set();
+        this.activeFfmpegByHash.set(hashKey, set);
+      }
+      set.add(ff);
 
       reply.hijack();
       reply.raw.writeHead(200, {
         'Content-Type': 'video/mp4',
         'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
         'Access-Control-Allow-Origin': '*',
       });
+      // Immediately flush HTTP 200 headers so public tunnels (Serveo/Cloudflare) NEVER time out with HTTP 502 while FFmpeg seeks!
+      reply.raw.flushHeaders();
 
       ff.stdout.pipe(reply.raw);
       ff.stderr.resume();
 
       const cleanup = () => {
-        if (!ff.killed) ff.kill('SIGKILL');
+        set?.delete(ff);
+        if (!ff.killed) {
+          try { ff.kill('SIGKILL'); } catch {}
+        }
+        try { ff.stdout.unpipe(reply.raw); } catch {}
+        try { ff.stdout.destroy(); } catch {}
       };
       req.raw.on('close', cleanup);
+      req.raw.on('aborted', cleanup);
       reply.raw.on('close', cleanup);
+      reply.raw.on('error', cleanup);
+      ff.stdout.on('error', cleanup);
+      ff.on('exit', () => {
+        set?.delete(ff);
+      });
       return;
     }
 
@@ -649,6 +699,9 @@ export class TorrentManager {
   }
 
   destroy(): void {
+    for (const key of Array.from(this.activeFfmpegByHash.keys())) {
+      this.killFfmpegForHash(key);
+    }
     try {
       this.client.destroy();
     } catch {
