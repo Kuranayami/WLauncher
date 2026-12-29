@@ -1,19 +1,40 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
+  Download,
+  ExternalLink,
   Globe,
   Link2,
+  Loader2,
   Lock,
+  LogIn,
   QrCode,
+  RefreshCw,
   Shield,
   Smartphone,
   StopCircle,
+  UserPlus,
   Wifi,
   X,
 } from 'lucide-react';
-import type { RoomState, TunnelStatus } from '@wlauncher/shared';
+import type { RoomState, TailscaleStatus, TunnelStatus } from '@wlauncher/shared';
 import { getApiBaseUrl } from '../lib/socket';
+
+async function openExternalUrl(url: string): Promise<void> {
+  const w = window as unknown as {
+    __TAURI__?: { core?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } };
+  };
+  if (w.__TAURI__?.core?.invoke) {
+    try {
+      await w.__TAURI__.core.invoke('plugin:shell|open', { path: url });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
 
 interface ShareModalProps {
   open: boolean;
@@ -49,8 +70,75 @@ export function ShareModal({
   const [turnUser, setTurnUser] = useState('');
   const [turnPass, setTurnPass] = useState('');
   const [turnMsg, setTurnMsg] = useState<string | null>(null);
+  const [tsStatus, setTsStatus] = useState<TailscaleStatus | null>(null);
+  const [tsBusy, setTsBusy] = useState(false);
+  const openedAuthUrlRef = useRef<string | null>(null);
 
   const base = getApiBaseUrl(serverUrl);
+
+  const fetchTailscaleStatus = async (refresh = false) => {
+    if (!isLocalHost) return;
+    try {
+      const res = await fetch(`${base}/api/tailscale/status${refresh ? '?refresh=1' : ''}`, {
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data: TailscaleStatus = await res.json();
+        setTsStatus(data);
+        if (data.authUrl && openedAuthUrlRef.current !== data.authUrl) {
+          openedAuthUrlRef.current = data.authUrl;
+          void openExternalUrl(data.authUrl);
+        }
+        if (data.state === 'connected') {
+          openedAuthUrlRef.current = null;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleInstallTailscale = async () => {
+    setTsBusy(true);
+    try {
+      const res = await fetch(`${base}/api/tailscale/install`, { method: 'POST' });
+      if (res.ok) {
+        const data: TailscaleStatus = await res.json();
+        setTsStatus(data);
+        if (data.authUrl && openedAuthUrlRef.current !== data.authUrl) {
+          openedAuthUrlRef.current = data.authUrl;
+          void openExternalUrl(data.authUrl);
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setTsBusy(false);
+    }
+  };
+
+  const handleConnectTailscale = async () => {
+    setTsBusy(true);
+    openedAuthUrlRef.current = null;
+    try {
+      const res = await fetch(`${base}/api/tailscale/connect`, { method: 'POST' });
+      if (res.ok) {
+        const data: TailscaleStatus = await res.json();
+        setTsStatus(data);
+        if (data.authUrl) {
+          openedAuthUrlRef.current = data.authUrl;
+          void openExternalUrl(data.authUrl);
+        }
+        if (data.state === 'connected') {
+          void fetchStatus();
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setTsBusy(false);
+    }
+  };
 
   const fetchStatus = async () => {
     try {
@@ -105,12 +193,27 @@ export function ShareModal({
   useEffect(() => {
     if (!open) return;
     void fetchStatus();
+    if (isLocalHost) {
+      void fetchTailscaleStatus(true);
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, room.id, onClose]);
+  }, [open, room.id, isLocalHost, onClose]);
+
+  // Auto-poll Tailscale every 2s while installing or waiting for browser sign-in so the permanent 100.x.y.z link appears instantly!
+  useEffect(() => {
+    if (!open || !isLocalHost || !tsStatus) return;
+    if (tsStatus.state !== 'installing' && tsStatus.state !== 'needs-login' && tsStatus.state !== 'stopped') {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void fetchTailscaleStatus(false);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [open, isLocalHost, tsStatus?.state]);
 
   if (!open) return null;
 
@@ -215,12 +318,16 @@ export function ShareModal({
 
   const lanUrlsList = Array.isArray(status?.lanUrls) ? status!.lanUrls : [];
   const isTailscaleUrl = (u: string) => /^https?:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(u);
-  const tailscaleUrls = lanUrlsList.filter(isTailscaleUrl);
+  const detectedTailscaleUrls = lanUrlsList.filter(isTailscaleUrl);
+  const tailscaleDirectUrl =
+    tsStatus?.state === 'connected' && tsStatus.directUrl
+      ? tsStatus.directUrl
+      : detectedTailscaleUrls[0] || null;
   const homeLanUrls = lanUrlsList.filter((u) => !isTailscaleUrl(u));
   const primaryInviteLink = status?.publicUrl
     ? withRoomQuery(status.publicUrl)
-    : tailscaleUrls[0]
-      ? withRoomQuery(tailscaleUrls[0])
+    : tailscaleDirectUrl
+      ? withRoomQuery(tailscaleDirectUrl)
       : homeLanUrls[0]
         ? withRoomQuery(homeLanUrls[0])
         : withRoomQuery(window.location.origin);
@@ -254,40 +361,158 @@ export function ShareModal({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5">
-          {/* Tailscale Direct P2P Link (Zero Drops, Never Expires, Direct Video Calls!) */}
-          {tailscaleUrls.length > 0 && (
-            <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/35 space-y-2.5">
+          {/* 1-Click Tailscale Auto-Setup & Permanent Direct P2P Link */}
+          {(isLocalHost || tailscaleDirectUrl) && (
+            <div
+              className={`p-4 rounded-xl border space-y-3 ${
+                tailscaleDirectUrl
+                  ? 'bg-emerald-500/10 border-emerald-500/35'
+                  : 'wl-bg-input border-white/12'
+              }`}
+            >
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2">
-                  <Shield className="w-4 h-4 text-emerald-400" />
-                  <span className="text-xs font-bold text-white">Tailscale Direct Link (Recommended — Never Drops)</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Shield className={`w-4 h-4 shrink-0 ${tailscaleDirectUrl ? 'text-emerald-400' : 'wl-accent-text'}`} />
+                  <span className="text-xs font-bold text-white">
+                    Tailscale Direct Link (Recommended — Never Drops)
+                  </span>
                 </div>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
-                  Direct P2P
-                </span>
-              </div>
-              {tailscaleUrls.map((tsUrl) => {
-                const full = withRoomQuery(tsUrl);
-                return (
-                  <div
-                    key={tsUrl}
-                    className="flex items-center gap-2 wl-bg-elevated border border-emerald-500/35 rounded-lg p-2"
-                  >
-                    <code className="flex-1 text-xs text-emerald-300 truncate">{full}</code>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {tailscaleDirectUrl ? (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                      Connected · P2P
+                    </span>
+                  ) : tsStatus?.state === 'installing' ? (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35 flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Installing...
+                    </span>
+                  ) : tsStatus?.state === 'needs-login' ? (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                      Needs Sign-In
+                    </span>
+                  ) : tsStatus?.state === 'stopped' ? (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-slate-300 border border-white/15">
+                      Installed · Paused
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-white/8 text-slate-400 border border-white/10">
+                      Not Set Up
+                    </span>
+                  )}
+                  {isLocalHost && (
                     <button
                       type="button"
-                      onClick={() => copyText(`ts-${tsUrl}`, full)}
-                      className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
+                      onClick={() => void fetchTailscaleStatus(true)}
+                      title="Refresh Tailscale status"
+                      className="p-1 rounded-md hover:bg-white/10 text-slate-400 hover:text-white cursor-pointer"
                     >
-                      {copiedKey === `ts-${tsUrl}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedKey === `ts-${tsUrl}` ? 'Copied' : 'Copy'}
+                      <RefreshCw className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {tailscaleDirectUrl ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2 wl-bg-elevated border border-emerald-500/35 rounded-lg p-2">
+                    <code className="flex-1 text-xs text-emerald-300 truncate">
+                      {withRoomQuery(tailscaleDirectUrl)}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => copyText('ts-direct', withRoomQuery(tailscaleDirectUrl))}
+                      className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      {copiedKey === 'ts-direct' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedKey === 'ts-direct' ? 'Copied' : 'Copy'}
                     </button>
                   </div>
-                );
-              })}
-              <p className="text-[11px] text-emerald-200/85 leading-snug">
-                Direct encrypted connection between Tailscale devices — never times out during 2-hour movies, full 1080p speed, and fixes NAT-blocked video calls!
-              </p>
+
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <p className="text-[11px] text-emerald-200/85 leading-snug flex-1 min-w-44">
+                      Permanent direct link — never times out during 2-hour movies and fixes NAT-blocked video calls.
+                    </p>
+                    {isLocalHost && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExternalUrl(
+                            tsStatus?.shareAdminUrl || 'https://login.tailscale.com/admin/machines'
+                          )
+                        }
+                        className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/18 border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1.5 cursor-pointer shrink-0 transition"
+                        title="Open Tailscale Machines page to click Share on this PC once"
+                      >
+                        <UserPlus className="w-3.5 h-3.5 text-emerald-400" />
+                        Share PC with Friend
+                        <ExternalLink className="w-3 h-3 opacity-70" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    {tsStatus?.message ||
+                      'Set up Tailscale in 1 click for a permanent direct link that never expires, streams full 1080p with zero drops, and fixes NAT-blocked video calls.'}
+                  </p>
+
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {tsStatus?.state === 'installing' ? (
+                      <div className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/35 text-xs font-semibold text-amber-200 flex items-center gap-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Installing Tailscale... (click Yes if Windows asks)
+                      </div>
+                    ) : tsStatus?.installed || tsStatus?.state === 'needs-login' || tsStatus?.state === 'stopped' ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={tsBusy}
+                          onClick={() => void handleConnectTailscale()}
+                          className="px-3.5 py-1.5 rounded-lg wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        >
+                          {tsBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LogIn className="w-3.5 h-3.5" />}
+                          {tsStatus?.state === 'needs-login' ? 'Open Sign-In & Connect' : 'Connect Tailscale'}
+                        </button>
+                        {tsStatus?.authUrl && (
+                          <button
+                            type="button"
+                            onClick={() => void openExternalUrl(tsStatus.authUrl!)}
+                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-medium text-white flex items-center gap-1 cursor-pointer"
+                          >
+                            Open Login Page
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={tsBusy}
+                          onClick={() => void handleInstallTailscale()}
+                          className="px-3.5 py-1.5 rounded-lg wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        >
+                          {tsBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                          Setup Tailscale (1-Click)
+                        </button>
+                        {tsStatus?.state === 'error' && (
+                          <button
+                            type="button"
+                            onClick={() => void openExternalUrl('https://tailscale.com/download/windows')}
+                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-slate-200 flex items-center gap-1 cursor-pointer"
+                          >
+                            Manual Download
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

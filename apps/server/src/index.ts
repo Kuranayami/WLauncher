@@ -22,6 +22,7 @@ import { CatalogManager } from './catalogManager.js';
 import { TorrentManager } from './torrentManager.js';
 import { ProviderManager } from './providerManager.js';
 import { HlsManager, parseHlsQuality } from './hlsManager.js';
+import { TailscaleManager } from './tailscaleManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -148,6 +149,7 @@ async function main() {
   );
   const providerManager = new ProviderManager(DATA_DIR);
   const hlsManager = new HlsManager(DATA_DIR, mediaManager.ffmpegPath);
+  const tailscaleManager = new TailscaleManager(PORT);
 
   // --- REST API ---
 
@@ -962,6 +964,30 @@ async function main() {
       iceServers: [...DEFAULT_STUN_SERVERS, entry],
       hasTurn: urls.some((u) => /^turns?:/i.test(u)),
     };
+  });
+
+  // --- 1-Click Tailscale Auto-Setup & Status API (Localhost Only) ---
+
+  app.get('/api/tailscale/status', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can inspect Tailscale status.' });
+    }
+    const query = req.query as { refresh?: string };
+    return tailscaleManager.getStatus(query.refresh === '1');
+  });
+
+  app.post('/api/tailscale/install', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can install Tailscale.' });
+    }
+    return tailscaleManager.install();
+  });
+
+  app.post('/api/tailscale/connect', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can start Tailscale sign-in.' });
+    }
+    return tailscaleManager.connect();
   });
 
   // --- Serve built Web SPA on the same single port when built (with fast gzip for remote website visitors) ---

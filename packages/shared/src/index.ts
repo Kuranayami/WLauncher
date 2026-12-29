@@ -232,6 +232,19 @@ export interface TunnelStatus {
   qrDataUrl?: string;
 }
 
+export interface TailscaleStatus {
+  installed: boolean;
+  running: boolean;
+  loggedIn: boolean;
+  state: 'not-installed' | 'installing' | 'stopped' | 'needs-login' | 'connected' | 'error';
+  ip: string | null;
+  dnsName: string | null;
+  directUrl: string | null;
+  authUrl: string | null;
+  shareAdminUrl: string;
+  message?: string;
+}
+
 export interface ServerInfo {
   appName: string;
   version: string;

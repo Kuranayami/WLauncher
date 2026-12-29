@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
+  Check,
   Download,
+  ExternalLink,
   Film,
   Globe,
   ImagePlus,
   Loader2,
   Lock,
+  LogIn,
   Palette,
   Plus,
   QrCode,
   Radio,
+  Shield,
   Sparkles,
   Trash2,
   Tv,
@@ -20,7 +24,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type { RoomSummary, ServerInfo } from '@wlauncher/shared';
+import type { RoomSummary, ServerInfo, TailscaleStatus } from '@wlauncher/shared';
 import type { UserProfile } from '../hooks/useRoom';
 import { useAppUpdater } from '../hooks/useAppUpdater';
 import { getRecentHostUrls, isCapacitorNative, parseHostInviteInput } from '../lib/socket';
@@ -78,6 +82,7 @@ export function JoinScreen({
   const [newRoomPass, setNewRoomPass] = useState('');
 
   const isNativeAndroid = isCapacitorNative();
+  const isDesktopWin = isTauriDesktop();
   const [showServerInput, setShowServerInput] = useState(isNativeAndroid && !serverUrl);
   const [draftServerUrl, setDraftServerUrl] = useState(serverUrl);
   const [recentHosts, setRecentHosts] = useState<string[]>(() => getRecentHostUrls());
@@ -87,6 +92,93 @@ export function JoinScreen({
   const qrStreamRef = useRef<MediaStream | null>(null);
   const qrTimerRef = useRef<number | null>(null);
   const pendingInviteRoomIdRef = useRef<string | null>(initialRoomId || null);
+
+  // Local PC Tailscale status on Windows 11 Desktop (works even when joining a friend's remote host link!)
+  const [localTs, setLocalTs] = useState<TailscaleStatus | null>(null);
+  const [tsBusy, setTsBusy] = useState(false);
+  const openedTsAuthRef = useRef<string | null>(null);
+
+  const openExternalSafely = async (url: string) => {
+    const w = window as unknown as {
+      __TAURI__?: { core?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } };
+    };
+    if (w.__TAURI__?.core?.invoke) {
+      try {
+        await w.__TAURI__.core.invoke('plugin:shell|open', { path: url });
+        return;
+      } catch {
+        // fall through
+      }
+    }
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
+  const fetchLocalTailscale = async (refresh = false) => {
+    if (!isDesktopWin) return;
+    try {
+      const origin =
+        window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
+          ? window.location.origin
+          : 'http://127.0.0.1:4000';
+      const res = await fetch(`${origin}/api/tailscale/status${refresh ? '?refresh=1' : ''}`, {
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data: TailscaleStatus = await res.json();
+        setLocalTs(data);
+        if (data.authUrl && openedTsAuthRef.current !== data.authUrl) {
+          openedTsAuthRef.current = data.authUrl;
+          void openExternalSafely(data.authUrl);
+        }
+        if (data.state === 'connected') {
+          openedTsAuthRef.current = null;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!isDesktopWin) return;
+    void fetchLocalTailscale(false);
+  }, [isDesktopWin]);
+
+  useEffect(() => {
+    if (!isDesktopWin || !localTs) return;
+    if (localTs.state !== 'installing' && localTs.state !== 'needs-login' && localTs.state !== 'stopped') return;
+    const timer = window.setInterval(() => void fetchLocalTailscale(false), 2000);
+    return () => window.clearInterval(timer);
+  }, [isDesktopWin, localTs?.state]);
+
+  const handleJoinScreenTailscale = async () => {
+    if (isNativeAndroid) {
+      void openExternalSafely('https://play.google.com/store/apps/details?id=com.tailscale.ipn');
+      return;
+    }
+    if (!isDesktopWin) return;
+    setTsBusy(true);
+    try {
+      const origin =
+        window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
+          ? window.location.origin
+          : 'http://127.0.0.1:4000';
+      const endpoint = localTs?.installed ? '/api/tailscale/connect' : '/api/tailscale/install';
+      const res = await fetch(`${origin}${endpoint}`, { method: 'POST' });
+      if (res.ok) {
+        const data: TailscaleStatus = await res.json();
+        setLocalTs(data);
+        if (data.authUrl) {
+          openedTsAuthRef.current = data.authUrl;
+          void openExternalSafely(data.authUrl);
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setTsBusy(false);
+    }
+  };
 
   const stopQrScanner = () => {
     if (qrTimerRef.current !== null) {
@@ -493,6 +585,59 @@ export function JoinScreen({
                       </button>
                     ))}
                   </div>
+                )}
+              </div>
+            )}
+
+            {/* 1-Click Tailscale Direct P2P Setup (Desktop Windows 11 & Android) */}
+            {(isDesktopWin || isNativeAndroid) && (
+              <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Shield
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      localTs?.state === 'connected' ? 'text-emerald-400' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="text-[11px] text-slate-300 truncate">
+                    {localTs?.state === 'connected'
+                      ? `Tailscale Ready (${localTs.ip})`
+                      : localTs?.state === 'installing'
+                        ? 'Installing Tailscale...'
+                        : localTs?.state === 'needs-login'
+                          ? 'Tailscale waiting for sign-in...'
+                          : 'Tailscale Direct P2P (Zero Drops)'}
+                  </span>
+                </div>
+
+                {localTs?.state === 'connected' ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-1 shrink-0">
+                    <Check className="w-3 h-3" />
+                    Connected
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={tsBusy || localTs?.state === 'installing'}
+                    onClick={() => void handleJoinScreenTailscale()}
+                    className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/18 border border-white/12 text-[11px] font-semibold text-white flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60 transition"
+                  >
+                    {tsBusy || localTs?.state === 'installing' ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : isNativeAndroid ? (
+                      <ExternalLink className="w-3 h-3" />
+                    ) : localTs?.installed ? (
+                      <LogIn className="w-3 h-3" />
+                    ) : (
+                      <Download className="w-3 h-3" />
+                    )}
+                    {isNativeAndroid
+                      ? 'Get Tailscale'
+                      : localTs?.state === 'installing'
+                        ? 'Installing...'
+                        : localTs?.installed
+                          ? 'Sign In'
+                          : 'Setup Tailscale'}
+                  </button>
                 )}
               </div>
             )}
