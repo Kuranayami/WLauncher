@@ -27,6 +27,13 @@ const optionalNativeStubPlugin = {
       namespace: 'wl-stub',
     }));
     buildApi.onLoad({ filter: /.*/, namespace: 'wl-stub' }, (args) => {
+      if (args.path === 'bufferutil' || args.path === 'utf-8-validate') {
+        // Throw so ws's try { require('bufferutil') } catch {} cleanly activates its built-in pure JS fallback!
+        return {
+          contents: `throw Object.assign(new Error("Optional native addon '${args.path}' disabled"), { code: "MODULE_NOT_FOUND" });`,
+          loader: 'js',
+        };
+      }
       if (args.path === 'utp-native') {
         return { contents: 'export default null;', loader: 'js' };
       }
