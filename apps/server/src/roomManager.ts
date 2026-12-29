@@ -503,8 +503,11 @@ export class RoomManager {
     if (!member) return {};
 
     member.isBuffering = isBuffering;
-    if (typeof bufferProgress === 'number') {
-      member.bufferProgress = Math.max(0, Math.min(100, Math.round(bufferProgress)));
+    if (typeof bufferProgress === 'number' && isBuffering && bufferProgress > 0 && bufferProgress < 100) {
+      member.bufferProgress = Math.max(1, Math.min(99, Math.round(bufferProgress)));
+    } else {
+      // Never leave stale "Preloading 0%..." when not actively RAM-preloading!
+      member.bufferProgress = undefined;
     }
     if (typeof readyToPlay === 'boolean') {
       member.readyToPlay = readyToPlay;
@@ -570,7 +573,7 @@ export class RoomManager {
 
     room.currentMedia = normalized;
     for (const m of room.members.values()) {
-      m.bufferProgress = 0;
+      m.bufferProgress = undefined;
       m.readyToPlay = false;
       m.isBuffering = false;
     }

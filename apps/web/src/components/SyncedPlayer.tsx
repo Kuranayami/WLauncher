@@ -815,6 +815,23 @@ export function SyncedPlayer({
     return () => window.clearInterval(interval);
   }, [media, playback, isServerSeekStream, streamStartOffset, autoplayBlocked, totalDuration]);
 
+  // Watchdog: browsers stop firing onProgress when paused once their pause buffer fills,
+  // so periodically check readyState/buffered while locally buffering to guarantee we NEVER get stuck!
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!isLocallyBufferingRef.current) return;
+      const v = videoRef.current;
+      if (!v) return;
+      const end = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
+      const ahead = end - v.currentTime;
+      if (v.readyState >= 3 || ahead >= 2.5 || (playbackStatusRef.current === 'paused' && v.readyState >= 2)) {
+        isLocallyBufferingRef.current = false;
+        onBufferingChange(false, undefined, true);
+      }
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [onBufferingChange]);
+
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
