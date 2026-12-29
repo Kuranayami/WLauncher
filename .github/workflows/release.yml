@@ -90,6 +90,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Flatten release assets (.exe, .msi, .apk)
+        run: |
+          mkdir -p release-upload
+          find release-assets -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.apk' \) -exec cp -v {} release-upload/ \;
+          ls -lh release-upload/
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -106,4 +112,4 @@ jobs:
             - **Android App:** `WLauncher-android.apk` — connect to your host PC via Invite Link or QR code.
 
             **Full Changelog:** https://github.com/Kuranayami/WLauncher/commits/${{ github.ref_name }}
-          files: release-assets/*
+          files: release-upload/*
