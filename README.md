@@ -44,12 +44,12 @@
 
 Watching anime or movies with friends shouldn't require paying for cloud servers, screensharing at blurry bitrates, or forcing everyone to download the same files. **WLauncher** runs right on your PC (`localhost`) and lets 2–6 friends connect straight to you from **any Web browser, Windows 11 app, or Android phone**.
 
-- 🎬 **Host Locally, Share One HTTPS Link** — Click **Share Link → Start Cloudflare Link** to generate a public `https://*.trycloudflare.com` URL and scannable **QR code** so friends join immediately with camera & mic working out of the box.
-- 📞 **Built-in Discord-Style Video & Voice Calls** — Direct peer-to-peer WebRTC mesh for 2–6 friends with glowing speaking rings, camera/mic/screen share, deafen, per-user volume sliders, Theater strip + Call Grid modes, and automatic **Voice Ducking**.
-- ⚡ **Zero-Lag Full Preloader & Ready Check** — Preloads episodes into browser memory before watching (with live `%`, `MB/s`, and `Ready X/Y` room indicators) so seeking and watching have zero buffering spinners.
-- 🧭 **Seanime-Style Discover (Zero API Keys)** — Infinite-scroll **Trending Anime, Airing Now, Anime Movies, Top Rated** (AniList) plus **Movies & TV Series** (Cinemeta + optional TMDB), paired with a persistent **Shared Watchlist**.
-- 🧲 **Local Files + Sequential Torrent Engine** — Stream `.mp4`/`.mkv` straight from your PC (with automatic `.ass`/`.srt` and embedded MKV subtitle extraction + FFmpeg remux/720p bandwidth saver) or stream sequentially from magnets, `.torrent` files, Torznab/RSS feeds, and 1-click **Prowlarr / Jackett** sync.
-- 🎨 **5 Dark Premium Cinema Themes** — Switch live between **Obsidian Violet**, **AMOLED Midnight**, **Sakura Neon**, **Crimson Theater**, and **Emerald Synth** with automatic session persistence on reload.
+- 🎬 **Host Locally, Share One HTTPS Link** — Click **Share Link → Start Public Link** (Serveo HTTPS or Cloudflare Quick Tunnel) to generate a public website URL and scannable **QR code** so friends on any Wi-Fi or mobile data join directly in Chrome/Safari with camera & mic working out of the box.
+- 📞 **Built-in Discord-Style Video & Voice Calls** — Direct peer-to-peer WebRTC mesh for 2–6 friends with custom profile pictures, glowing speaking rings, camera/mic/screen share, deafen, per-user volume sliders, Theater strip + Call Grid modes, and automatic **Voice Ducking**.
+- ⚡ **Adaptive Tunnel Streaming & Real-Time Sync** — Local & LAN viewers get full-quality original remux, while remote public-tunnel and Android viewers automatically get smooth bandwidth-capped 720p/480p zero-B-frame CFR streams for zero buffering and locked A/V lip-sync.
+- 🧭 **Seanime-Style Discover (Zero API Keys)** — Infinite-scroll **Trending Anime, Airing Now, Tagalog Dub, English Dub, Anime Movies, Top Rated** (AniList + source-verified dubs) plus **Movies & TV Series** (Cinemeta + optional TMDB), paired with a persistent **Shared Watchlist**.
+- 🧲 **Local Files + Sequential Torrent Engine** — Stream `.mp4`/`.mkv` straight from your PC (with automatic `.ass`/`.srt`, embedded MKV subtitles, Sub/Eng Dub/Tagalog Dub track switching, and season/episode switcher) or stream sequentially from magnets, `.torrent` files, Torznab/RSS feeds, and 1-click **Prowlarr / Jackett** sync.
+- 🎨 **Flat Dark Cinema Themes & Custom Avatars** — Switch live between **Monochrome Noir** and 5 dark flat themes (zero gradients), with custom uploaded profile pictures and automatic session persistence on reload.
 
 ---
 

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import WebTorrent, { type Instance as WebTorrentClient, type Torrent as WebTorrentTorrent, type TorrentFile } from 'webtorrent';
 import type { AudioTrack, MediaItem, SubtitleTrack, TorrentFileInfo, TorrentInfo } from '@wlauncher/shared';
-import { assToVtt, classifyAudioStream, shiftVttTimestamps, srtToVtt } from './mediaManager.js';
+import { assToVtt, classifyAudioStream, isRemoteTunnelRequest, shiftVttTimestamps, srtToVtt } from './mediaManager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -58,7 +58,7 @@ export class TorrentManager {
     if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
     try {
       const firstPiece = Math.floor(offset / pieceLen);
-      const headerPieces = Math.min(Math.ceil((6 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
+      const headerPieces = Math.min(Math.ceil((16 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
       torrent.critical(firstPiece, firstPiece + Math.max(0, headerPieces));
 
       // Also prioritize last ~2 MB (MKV Cues seek table / MP4 moov atom) so seeking works immediately!
@@ -364,13 +364,35 @@ export class TorrentManager {
 
     this.prioritizeFileForStreaming(torrent, file);
 
-    const query = req.query as { mode?: string; audio?: string; start?: string; raw?: string; force?: string };
+    const query = req.query as {
+      mode?: string;
+      audio?: string;
+      start?: string;
+      raw?: string;
+      force?: string;
+      quality?: string;
+    };
     const isRaw = query.raw === '1';
     const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
     const rawMode = isRaw ? undefined : query.mode || (audioIdx !== null ? 'remux' : undefined);
     const isAndroidUa = /Android/i.test(String(req.headers['user-agent'] || ''));
-    // Android hardware MediaCodec loses A/V lip-sync on seeked B-frame fMP4 remux; auto-upgrade to zero-B-frame 720p CFR unless force=1
-    const mode = rawMode === 'remux' && isAndroidUa && query.force !== '1' ? 'transcode' : rawMode;
+    const isRemote = !isRaw && isRemoteTunnelRequest(req);
+    const isLargeFile = file.length > 400 * 1024 * 1024;
+    // Android MediaCodec & remote public tunnels (Serveo/Cloudflare) auto-upgrade from high-bitrate BluRay remux
+    // to smooth bandwidth-capped zero-B-frame CFR (1.5 Mbps 720p or 850 kbps 480p) unless user forces Original (force=1)!
+    const shouldAutoTranscode =
+      !isRaw &&
+      query.force !== '1' &&
+      Boolean(this.ffmpegPath) &&
+      ((rawMode === 'remux' && (isAndroidUa || isRemote)) ||
+        (!rawMode && isRemote && isLargeFile));
+    const mode = shouldAutoTranscode ? 'transcode' : rawMode;
+    const is480p = query.quality === '480';
+    const scaleFilter = is480p ? 'scale=-2:min(480\\,ih)' : 'scale=-2:min(720\\,ih)';
+    const maxRate = is480p ? '850k' : isRemote ? '1500k' : '2200k';
+    const bufSize = is480p ? '1700k' : isRemote ? '3000k' : '4400k';
+    const crf = is480p ? '27' : isRemote ? '25' : '24';
+    const audioBitrate = is480p || isRemote ? '96k' : '128k';
     const ext = path.extname(file.name).toLowerCase();
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
@@ -447,10 +469,10 @@ export class TorrentManager {
           'pipe:1'
         );
       } else {
-        // Zero-latency, zero-B-frame CFR 720p stream: 100% locked A/V lip-sync on Android MediaCodec & low-bandwidth tunnels!
+        // Zero-latency, zero-B-frame CFR stream: locked A/V lip-sync on Android & smooth zero-buffering on public tunnels!
         args.push(
           '-vf',
-          'scale=-2:min(720\\,ih)',
+          scaleFilter,
           '-c:v',
           'libx264',
           '-preset',
@@ -466,11 +488,11 @@ export class TorrentManager {
           '-sc_threshold',
           '0',
           '-crf',
-          '24',
+          crf,
           '-maxrate',
-          '2500k',
+          maxRate,
           '-bufsize',
-          '5000k',
+          bufSize,
           '-pix_fmt',
           'yuv420p',
           '-fps_mode',
@@ -480,7 +502,7 @@ export class TorrentManager {
           '-af',
           'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
           '-b:a',
-          '128k',
+          audioBitrate,
           '-ac',
           '2',
           '-muxdelay',

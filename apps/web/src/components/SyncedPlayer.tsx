@@ -115,6 +115,7 @@ export function SyncedPlayer({
   const lastPlaybackUpdatedAtRef = useRef<number>(0);
   const lastProgressRef = useRef<{ time: number; atMs: number }>({ time: 0, atMs: Date.now() });
   const waitingTimerRef = useRef<number | null>(null);
+  const isLocallyBufferingRef = useRef(false);
 
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -128,7 +129,7 @@ export function SyncedPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSubId, setActiveSubId] = useState<string>('off');
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(null);
-  const [streamMode, setStreamMode] = useState<'default' | 'remux' | 'transcode'>('default');
+  const [streamMode, setStreamMode] = useState<'default' | 'remux' | 'transcode' | 'transcode-480'>('default');
   const [syncBadge, setSyncBadge] = useState<{ label: string; ok: boolean }>({ label: 'In Sync', ok: true });
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [showControls, setShowControls] = useState(true);
@@ -268,6 +269,33 @@ export function SyncedPlayer({
   }>({ status: 'idle', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
   const [dismissedPreloadOverlay, setDismissedPreloadOverlay] = useState(false);
 
+  const isMobileDevice = useMemo(
+    () => typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent),
+    []
+  );
+
+  // Detect if connected through an external internet tunnel (Serveo / Cloudflare / lhr.life / ngrok)
+  // rather than localhost or home LAN Wi-Fi
+  const isRemoteTunnel = useMemo(() => {
+    try {
+      const target = getApiBaseUrl(serverUrl) || window.location.origin;
+      const host = new URL(target).hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '[::1]' ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }, [serverUrl]);
+
   // Reset per-video state when media changes — and immediately jump to live room time for late-joiners!
   useEffect(() => {
     setStreamMode('default');
@@ -278,6 +306,7 @@ export function SyncedPlayer({
     setAutoplayBlocked(false);
     setDismissedPreloadOverlay(false);
     setBufferedPct(0);
+    isLocallyBufferingRef.current = false;
     lastReportedPctRef.current = -1;
     lastProgressRef.current = { time: 0, atMs: Date.now() };
     lastPlaybackUpdatedAtRef.current = playback.updatedAtMs;
@@ -285,7 +314,7 @@ export function SyncedPlayer({
     const willUseServerSeek =
       Boolean(media) &&
       (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
-      (media!.streamUrl.includes('mode=remux') || media!.streamUrl.includes('mode=transcode'));
+      (isRemoteTunnel || media!.streamUrl.includes('mode=remux') || media!.streamUrl.includes('mode=transcode'));
 
     const expectedAtJoin = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
     if (willUseServerSeek && Number.isFinite(expectedAtJoin) && expectedAtJoin > 3) {
@@ -360,20 +389,16 @@ export function SyncedPlayer({
     };
   }, [media?.id, media?.durationSec, media?.sourceType, media?.streamUrl, serverUrl]);
 
-  const isMobileDevice = useMemo(
-    () => typeof navigator !== 'undefined' && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent),
-    []
-  );
-
-  // On Android/mobile, Auto Stream uses zero-B-frame 720p CFR transcode for remuxed MKV/audio-switched streams
-  // so Android hardware MediaCodec NEVER loses video-vs-audio lip-sync after seeking!
+  // On Android/mobile OR remote public tunnels, Auto Stream uses bandwidth-capped 720p CFR transcode (~1.5 Mbps)
+  // so 6–10 GB BluRay MKVs never saturate tunnels or desync Android MediaCodec!
   const effectiveAutoUsesTranscode =
-    isMobileDevice &&
+    (isMobileDevice || isRemoteTunnel) &&
     ffmpegAvailable &&
     streamMode === 'default' &&
     Boolean(media) &&
     (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
-    (selectedAudioIndex !== null ||
+    (isRemoteTunnel ||
+      selectedAudioIndex !== null ||
       media!.streamUrl.includes('mode=remux') ||
       media!.streamUrl.includes('mode=transcode'));
 
@@ -382,6 +407,7 @@ export function SyncedPlayer({
     (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
     (streamMode === 'remux' ||
       streamMode === 'transcode' ||
+      streamMode === 'transcode-480' ||
       effectiveAutoUsesTranscode ||
       selectedAudioIndex !== null ||
       media!.streamUrl.includes('mode=remux') ||
@@ -392,14 +418,17 @@ export function SyncedPlayer({
 
   const getRealCurrentTime = () => effectiveOffset + (videoRef.current?.currentTime ?? 0);
 
-  // Compute network stream URL (supports mode=remux|transcode, audio=<idx> for Sub/Dub, and start=<sec> for instant FFmpeg seeking)
+  // Compute network stream URL (supports mode=remux|transcode, quality=480, audio=<idx> for Sub/Dub, and start=<sec>)
   const networkStreamUrl = (() => {
     if (!media) return '';
     let url = media.streamUrl;
     if (media.sourceType === 'local' || media.sourceType === 'torrent') {
       const [basePath, existingQs] = url.split('?');
       const params = new URLSearchParams(existingQs || '');
-      if (streamMode !== 'default') {
+      if (streamMode === 'transcode-480') {
+        params.set('mode', 'transcode');
+        params.set('quality', '480');
+      } else if (streamMode !== 'default') {
         params.set('mode', streamMode);
         if (streamMode === 'remux') params.set('force', '1');
       } else if (effectiveAutoUsesTranscode) {
@@ -407,7 +436,7 @@ export function SyncedPlayer({
       }
       if (selectedAudioIndex !== null) {
         params.set('audio', String(selectedAudioIndex));
-        if (!params.has('mode')) params.set('mode', isMobileDevice ? 'transcode' : 'remux');
+        if (!params.has('mode')) params.set('mode', isMobileDevice || isRemoteTunnel ? 'transcode' : 'remux');
       }
       if (isServerSeekStream && streamStartOffset > 0) {
         params.set('start', String(Math.floor(streamStartOffset)));
@@ -890,19 +919,36 @@ export function SyncedPlayer({
   const updateNativeBuffer = (v: HTMLVideoElement) => {
     if (preloadState.status === 'ready') {
       setBufferedPct(100);
+      if (isLocallyBufferingRef.current) {
+        isLocallyBufferingRef.current = false;
+        onBufferingChange(false, 100, true);
+      }
       return;
     }
     if (v.buffered.length === 0) return;
     const end = v.buffered.end(v.buffered.length - 1);
     const denom = totalDuration || (Number.isFinite(v.duration) ? v.duration : 0);
-    if (!denom || !Number.isFinite(denom)) return;
     const realEnd = effectiveOffset + end;
-    const pct = Math.min(100, Math.round((realEnd / denom) * 100));
-    setBufferedPct(pct);
+    const pct = denom && Number.isFinite(denom) ? Math.min(100, Math.round((realEnd / denom) * 100)) : bufferedPct;
+    if (denom && Number.isFinite(denom)) {
+      setBufferedPct(pct);
+    }
     const ahead = end - v.currentTime;
+
+    // Crucial fix: clear stuck "Buffering..." even while room is PAUSED (e.g. Auto-Pause when a friend buffers)
+    // as soon as the browser buffers 3.5+ seconds ahead or reaches HAVE_FUTURE_DATA!
+    if (isLocallyBufferingRef.current && (v.readyState >= 3 || ahead >= 3.5)) {
+      isLocallyBufferingRef.current = false;
+      lastReportedPctRef.current = pct;
+      onBufferingChange(false, pct, true);
+      return;
+    }
+
     if (preloadState.status === 'streaming-only' && Math.abs(pct - lastReportedPctRef.current) >= 15) {
       lastReportedPctRef.current = pct;
-      onBufferingChange(ahead < 3, pct, ahead >= 10 || pct >= 95);
+      const stillStarved = playbackStatusRef.current === 'playing' && ahead < 2 && v.readyState < 3;
+      isLocallyBufferingRef.current = stillStarved;
+      onBufferingChange(stillStarved, pct, ahead >= 4 || pct >= 95);
     }
   };
 
@@ -927,13 +973,13 @@ export function SyncedPlayer({
     }
   };
 
-  const handleChangeStreamMode = (nextMode: 'default' | 'remux' | 'transcode') => {
+  const handleChangeStreamMode = (nextMode: 'default' | 'remux' | 'transcode' | 'transcode-480') => {
     const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
     if (nextMode !== 'default' && resumeSec > 1) {
       setStreamStartOffset(resumeSec);
       setIsSeekingStream(true);
     } else if (nextMode === 'default') {
-      setStreamStartOffset(0);
+      setStreamStartOffset(isRemoteTunnel && resumeSec > 1 ? resumeSec : 0);
     }
     setStreamMode(nextMode);
   };
@@ -1020,11 +1066,29 @@ export function SyncedPlayer({
               onTimeUpdateExternal?.(realTime);
               updateNativeBuffer(e.currentTarget);
             }}
-            onWaiting={() => {
+            onWaiting={(e) => {
+              const v = e.currentTarget;
               if (waitingTimerRef.current) window.clearTimeout(waitingTimerRef.current);
               waitingTimerRef.current = window.setTimeout(() => {
+                // Only report buffering if the room is actually playing AND the video is genuinely starved
+                if (playbackStatusRef.current !== 'playing') return;
+                const end = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
+                const ahead = end - v.currentTime;
+                if (v.readyState >= 3 && ahead >= 2) return;
+                isLocallyBufferingRef.current = true;
                 onBufferingChange(true);
-              }, 800);
+              }, 1500);
+            }}
+            onPause={() => {
+              if (waitingTimerRef.current) {
+                window.clearTimeout(waitingTimerRef.current);
+                waitingTimerRef.current = null;
+              }
+              const v = videoRef.current;
+              if (isLocallyBufferingRef.current && v && v.readyState >= 3) {
+                isLocallyBufferingRef.current = false;
+                onBufferingChange(false, undefined, true);
+              }
             }}
             onPlaying={(e) => {
               if (playbackStatusRef.current !== 'playing') {
@@ -1044,6 +1108,7 @@ export function SyncedPlayer({
                 streamRequestedAtRef.current = 0;
               }
               lastProgressRef.current = { time: videoRef.current?.currentTime ?? 0, atMs: Date.now() };
+              isLocallyBufferingRef.current = false;
               setIsSeekingStream(false);
               onBufferingChange(false, undefined, true);
             }}
@@ -1052,8 +1117,25 @@ export function SyncedPlayer({
                 window.clearTimeout(waitingTimerRef.current);
                 waitingTimerRef.current = null;
               }
+              isLocallyBufferingRef.current = false;
               setIsSeekingStream(false);
               onBufferingChange(false, undefined, true);
+            }}
+            onCanPlayThrough={() => {
+              if (waitingTimerRef.current) {
+                window.clearTimeout(waitingTimerRef.current);
+                waitingTimerRef.current = null;
+              }
+              isLocallyBufferingRef.current = false;
+              setIsSeekingStream(false);
+              onBufferingChange(false, undefined, true);
+            }}
+            onSeeked={() => {
+              const v = videoRef.current;
+              if (v && v.readyState >= 3 && isLocallyBufferingRef.current) {
+                isLocallyBufferingRef.current = false;
+                onBufferingChange(false, undefined, true);
+              }
             }}
             onError={() => {
               // Auto-recover if a live FFmpeg stream drops on mobile/slow internet (respecting cooldown)
@@ -1235,13 +1317,18 @@ export function SyncedPlayer({
               {(media.sourceType === 'local' || media.sourceType === 'torrent') && ffmpegAvailable && (
                 <select
                   value={streamMode}
-                  onChange={(e) => handleChangeStreamMode(e.target.value as 'default' | 'remux' | 'transcode')}
-                  title="Stream compatibility mode"
-                  className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-28 sm:max-w-none"
+                  onChange={(e) =>
+                    handleChangeStreamMode(e.target.value as 'default' | 'remux' | 'transcode' | 'transcode-480')
+                  }
+                  title="Stream quality & bandwidth mode"
+                  className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-32 sm:max-w-none"
                 >
-                  <option value="default">{isMobileDevice ? 'Auto (720p Sync)' : 'Auto'}</option>
+                  <option value="default">
+                    {isRemoteTunnel ? 'Auto (Tunnel 720p)' : isMobileDevice ? 'Auto (720p Sync)' : 'Auto'}
+                  </option>
                   <option value="remux">Original Remux</option>
-                  <option value="transcode">720p Zero-Lag</option>
+                  <option value="transcode">720p Smooth</option>
+                  <option value="transcode-480">480p Data Saver</option>
                 </select>
               )}
 

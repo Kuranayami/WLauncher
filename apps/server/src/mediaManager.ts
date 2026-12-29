@@ -179,6 +179,40 @@ export function shiftVttTimestamps(vttText: string, offsetSec: number): string {
   return `${out.join('\n\n')}\n`;
 }
 
+const REMOTE_TUNNEL_HEADERS = [
+  'cf-connecting-ip',
+  'cf-ray',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-real-ip',
+  'forwarded',
+  'via',
+  'true-client-ip',
+];
+
+export function isRemoteTunnelRequest(req: FastifyRequest): boolean {
+  const headers = req.headers;
+  for (const h of REMOTE_TUNNEL_HEADERS) {
+    if (headers[h]) return true;
+  }
+  const hostRaw = String(headers['host'] || '').toLowerCase();
+  const hostOnly = hostRaw.startsWith('[')
+    ? hostRaw.slice(0, hostRaw.indexOf(']') + 1)
+    : hostRaw.split(':')[0];
+  if (!hostOnly) return false;
+  if (
+    hostOnly === 'localhost' ||
+    hostOnly === '127.0.0.1' ||
+    hostOnly === '[::1]' ||
+    /^10\./.test(hostOnly) ||
+    /^192\.168\./.test(hostOnly) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(hostOnly)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function classifyAudioStream(
   index: number,
   language?: string,
@@ -519,11 +553,25 @@ export class MediaManager {
       return;
     }
 
-    const query = req.query as { mode?: string; start?: string; audio?: string; force?: string };
+    const query = req.query as { mode?: string; start?: string; audio?: string; force?: string; quality?: string };
     const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
     const rawMode = query.mode || (audioIdx !== null ? 'remux' : undefined);
     const isAndroidUa = /Android/i.test(String(req.headers['user-agent'] || ''));
-    const mode = rawMode === 'remux' && isAndroidUa && query.force !== '1' ? 'transcode' : rawMode;
+    const isRemote = isRemoteTunnelRequest(req);
+    const isLargeFile = entry.sizeBytes > 400 * 1024 * 1024;
+    // Auto-optimize remote internet tunnel streams & Android MKVs to smooth low-bitrate CFR so free tunnels never buffer!
+    const shouldAutoTranscode =
+      query.force !== '1' &&
+      Boolean(this.ffmpegPath) &&
+      ((rawMode === 'remux' && (isAndroidUa || isRemote)) ||
+        (!rawMode && isRemote && isLargeFile));
+    const mode = shouldAutoTranscode ? 'transcode' : rawMode;
+    const is480p = query.quality === '480';
+    const scaleFilter = is480p ? 'scale=-2:min(480\\,ih)' : 'scale=-2:min(720\\,ih)';
+    const maxRate = is480p ? '850k' : isRemote ? '1500k' : '2200k';
+    const bufSize = is480p ? '1700k' : isRemote ? '3000k' : '4400k';
+    const crf = is480p ? '27' : isRemote ? '25' : '24';
+    const audioBitrate = is480p || isRemote ? '96k' : '128k';
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
       const parsedStart = Number(query.start ?? 0);
@@ -588,7 +636,7 @@ export class MediaManager {
       } else {
         args.push(
           '-vf',
-          'scale=-2:min(720\\,ih)',
+          scaleFilter,
           '-c:v',
           'libx264',
           '-preset',
@@ -604,11 +652,11 @@ export class MediaManager {
           '-sc_threshold',
           '0',
           '-crf',
-          '24',
+          crf,
           '-maxrate',
-          '2500k',
+          maxRate,
           '-bufsize',
-          '5000k',
+          bufSize,
           '-pix_fmt',
           'yuv420p',
           '-fps_mode',
@@ -618,7 +666,7 @@ export class MediaManager {
           '-af',
           'aresample=async=1:min_hard_comp=0.100000:first_pts=0',
           '-b:a',
-          '128k',
+          audioBitrate,
           '-ac',
           '2',
           '-muxdelay',
