@@ -129,7 +129,9 @@ export function SyncedPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSubId, setActiveSubId] = useState<string>('off');
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(null);
-  const [streamMode, setStreamMode] = useState<'default' | 'remux' | 'transcode' | 'transcode-480'>('default');
+  const [streamMode, setStreamMode] = useState<
+    'default' | 'remux' | 'transcode-1080' | 'transcode-720' | 'transcode-480'
+  >('default');
   const [syncBadge, setSyncBadge] = useState<{ label: string; ok: boolean }>({ label: 'In Sync', ok: true });
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [showControls, setShowControls] = useState(true);
@@ -406,7 +408,8 @@ export function SyncedPlayer({
     Boolean(media) &&
     (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
     (streamMode === 'remux' ||
-      streamMode === 'transcode' ||
+      streamMode === 'transcode-1080' ||
+      streamMode === 'transcode-720' ||
       streamMode === 'transcode-480' ||
       effectiveAutoUsesTranscode ||
       selectedAudioIndex !== null ||
@@ -418,21 +421,28 @@ export function SyncedPlayer({
 
   const getRealCurrentTime = () => effectiveOffset + (videoRef.current?.currentTime ?? 0);
 
-  // Compute network stream URL (supports mode=remux|transcode, quality=480, audio=<idx> for Sub/Dub, and start=<sec>)
+  // Compute network stream URL (supports mode=remux|transcode, quality=1080|720|480, audio=<idx> for Sub/Dub, and start=<sec>)
   const networkStreamUrl = (() => {
     if (!media) return '';
     let url = media.streamUrl;
     if (media.sourceType === 'local' || media.sourceType === 'torrent') {
       const [basePath, existingQs] = url.split('?');
       const params = new URLSearchParams(existingQs || '');
-      if (streamMode === 'transcode-480') {
+      if (streamMode === 'transcode-1080') {
+        params.set('mode', 'transcode');
+        params.set('quality', '1080');
+      } else if (streamMode === 'transcode-720') {
+        params.set('mode', 'transcode');
+        params.set('quality', '720');
+      } else if (streamMode === 'transcode-480') {
         params.set('mode', 'transcode');
         params.set('quality', '480');
-      } else if (streamMode !== 'default') {
-        params.set('mode', streamMode);
-        if (streamMode === 'remux') params.set('force', '1');
+      } else if (streamMode === 'remux') {
+        params.set('mode', 'remux');
+        params.set('force', '1');
       } else if (effectiveAutoUsesTranscode) {
         params.set('mode', 'transcode');
+        params.set('quality', '1080');
       }
       if (selectedAudioIndex !== null) {
         params.set('audio', String(selectedAudioIndex));
@@ -990,7 +1000,9 @@ export function SyncedPlayer({
     }
   };
 
-  const handleChangeStreamMode = (nextMode: 'default' | 'remux' | 'transcode' | 'transcode-480') => {
+  const handleChangeStreamMode = (
+    nextMode: 'default' | 'remux' | 'transcode-1080' | 'transcode-720' | 'transcode-480'
+  ) => {
     const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
     if (nextMode !== 'default' && resumeSec > 1) {
       setStreamStartOffset(resumeSec);
@@ -1335,16 +1347,24 @@ export function SyncedPlayer({
                 <select
                   value={streamMode}
                   onChange={(e) =>
-                    handleChangeStreamMode(e.target.value as 'default' | 'remux' | 'transcode' | 'transcode-480')
+                    handleChangeStreamMode(
+                      e.target.value as
+                        | 'default'
+                        | 'remux'
+                        | 'transcode-1080'
+                        | 'transcode-720'
+                        | 'transcode-480'
+                    )
                   }
                   title="Stream quality & bandwidth mode"
-                  className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-32 sm:max-w-none"
+                  className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-36 sm:max-w-none"
                 >
                   <option value="default">
-                    {isRemoteTunnel ? 'Auto (Tunnel 720p)' : isMobileDevice ? 'Auto (720p Sync)' : 'Auto'}
+                    {isRemoteTunnel || isMobileDevice ? 'Auto (1080p HD)' : 'Auto (Original)'}
                   </option>
-                  <option value="remux">Original Remux</option>
-                  <option value="transcode">720p Smooth</option>
+                  <option value="remux">Original (Max Quality)</option>
+                  <option value="transcode-1080">1080p HD (Smooth)</option>
+                  <option value="transcode-720">720p Smooth</option>
                   <option value="transcode-480">480p Data Saver</option>
                 </select>
               )}

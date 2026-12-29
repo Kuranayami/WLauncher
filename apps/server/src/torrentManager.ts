@@ -388,11 +388,18 @@ export class TorrentManager {
         (!rawMode && isRemote && isLargeFile));
     const mode = shouldAutoTranscode ? 'transcode' : rawMode;
     const is480p = query.quality === '480';
-    const scaleFilter = is480p ? 'scale=-2:min(480\\,ih)' : 'scale=-2:min(720\\,ih)';
-    const maxRate = is480p ? '850k' : isRemote ? '1500k' : '2200k';
-    const bufSize = is480p ? '1700k' : isRemote ? '3000k' : '4400k';
-    const crf = is480p ? '27' : isRemote ? '25' : '24';
-    const audioBitrate = is480p || isRemote ? '96k' : '128k';
+    const is720p = query.quality === '720';
+    // Default remote tunnel & Android transcode to crisp 1080p Full HD (~3.2 Mbps superfast CABAC — sharp like Crunchyroll/Netflix!)
+    const scaleFilter = is480p
+      ? 'scale=-2:min(480\\,ih)'
+      : is720p
+        ? 'scale=-2:min(720\\,ih)'
+        : 'scale=-2:min(1080\\,ih)';
+    const preset = is480p ? 'ultrafast' : 'superfast';
+    const maxRate = is480p ? '900k' : is720p ? '1800k' : '3200k';
+    const bufSize = is480p ? '1800k' : is720p ? '3600k' : '6400k';
+    const crf = is480p ? '26' : is720p ? '23' : '21';
+    const audioBitrate = is480p ? '96k' : is720p ? '128k' : '160k';
     const ext = path.extname(file.name).toLowerCase();
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
@@ -476,7 +483,7 @@ export class TorrentManager {
           '-c:v',
           'libx264',
           '-preset',
-          'ultrafast',
+          preset,
           '-tune',
           'zerolatency',
           '-profile:v',
