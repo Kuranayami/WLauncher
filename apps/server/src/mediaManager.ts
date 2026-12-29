@@ -16,6 +16,8 @@ export interface RegisteredFile {
   mimeType: string;
   sizeBytes: number;
   ext: string;
+  needsVideoTranscode?: boolean;
+  bitrateBps?: number;
 }
 
 export interface RegisteredSubtitle {
@@ -190,6 +192,42 @@ const REMOTE_TUNNEL_HEADERS = [
   'true-client-ip',
 ];
 
+function isTailscaleHost(hostOnly: string): boolean {
+  if (!hostOnly) return false;
+  if (hostOnly.endsWith('.ts.net')) return true;
+  // Tailscale CGNAT IPv4 range: 100.64.0.0/10 (100.64.x.x - 100.127.x.x)
+  const m = hostOnly.match(/^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (m) {
+    const second = Number(m[1]);
+    return second >= 64 && second <= 127;
+  }
+  return false;
+}
+
+export function isTailscaleRequest(req: FastifyRequest): boolean {
+  const headers = req.headers;
+  for (const h of REMOTE_TUNNEL_HEADERS) {
+    if (headers[h]) return false;
+  }
+  const hostRaw = String(headers['host'] || '').toLowerCase();
+  const hostOnly = hostRaw.startsWith('[')
+    ? hostRaw.slice(0, hostRaw.indexOf(']') + 1)
+    : hostRaw.split(':')[0];
+  return isTailscaleHost(hostOnly);
+}
+
+/**
+ * Returns true when a video track cannot be reliably hardware-decoded in Chromium/WebView2
+ * via stream-copy remux (e.g. 10-bit H.264 Hi10P `yuv420p10le`, HEVC/H.265, 10-bit 4:4:4, AV1/MPEG4).
+ */
+export function isBrowserIncompatibleVideo(codecName?: string, pixFmt?: string): boolean {
+  const codec = (codecName || '').toLowerCase();
+  const fmt = (pixFmt || '').toLowerCase();
+  if (codec && codec !== 'h264') return true;
+  if (fmt && fmt !== 'yuv420p' && fmt !== 'yuvj420p') return true;
+  return false;
+}
+
 export function isRemoteTunnelRequest(req: FastifyRequest): boolean {
   const headers = req.headers;
   for (const h of REMOTE_TUNNEL_HEADERS) {
@@ -206,7 +244,8 @@ export function isRemoteTunnelRequest(req: FastifyRequest): boolean {
     hostOnly === '[::1]' ||
     /^10\./.test(hostOnly) ||
     /^192\.168\./.test(hostOnly) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(hostOnly)
+    /^172\.(1[6-9]|2\d|3[01])\./.test(hostOnly) ||
+    isTailscaleHost(hostOnly)
   ) {
     return false;
   }
@@ -275,7 +314,13 @@ export class MediaManager {
   private probeFileMetadata(
     mediaId: string,
     filePath: string
-  ): { durationSec?: number; audioTracks: AudioTrack[]; subtitles: SubtitleTrack[] } {
+  ): {
+    durationSec?: number;
+    bitrateBps?: number;
+    needsVideoTranscode?: boolean;
+    audioTracks: AudioTrack[];
+    subtitles: SubtitleTrack[];
+  } {
     if (!this.ffprobePath || !this.ffmpegPath) {
       return { audioTracks: [], subtitles: [] };
     }
@@ -289,7 +334,7 @@ export class MediaManager {
         '-analyzeduration',
         '1500000',
         '-show_entries',
-        'format=duration:stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default',
+        'format=duration,bit_rate:stream=index,codec_type,codec_name,pix_fmt:stream_tags=language,title:stream_disposition=default',
         '-of',
         'json',
         filePath,
@@ -300,22 +345,28 @@ export class MediaManager {
 
     try {
       const parsed = JSON.parse(res.stdout) as {
-        format?: { duration?: string };
+        format?: { duration?: string; bit_rate?: string };
         streams?: Array<{
           index: number;
           codec_type?: string;
           codec_name?: string;
+          pix_fmt?: string;
           tags?: { language?: string; title?: string };
           disposition?: { default?: number };
         }>;
       };
       const rawDur = Number(parsed.format?.duration);
       const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : undefined;
+      const rawBr = Number(parsed.format?.bit_rate);
+      const bitrateBps = Number.isFinite(rawBr) && rawBr > 0 ? Math.round(rawBr) : undefined;
+      let needsVideoTranscode = false;
       const audioTracks: AudioTrack[] = [];
       const subtitles: SubtitleTrack[] = [];
 
       for (const stream of parsed.streams ?? []) {
-        if (stream.codec_type === 'audio') {
+        if (stream.codec_type === 'video' && !needsVideoTranscode) {
+          needsVideoTranscode = isBrowserIncompatibleVideo(stream.codec_name, stream.pix_fmt);
+        } else if (stream.codec_type === 'audio') {
           audioTracks.push(
             classifyAudioStream(
               stream.index,
@@ -341,7 +392,7 @@ export class MediaManager {
           });
         }
       }
-      return { durationSec, audioTracks, subtitles };
+      return { durationSec, bitrateBps, needsVideoTranscode, audioTracks, subtitles };
     } catch {
       return { audioTracks: [], subtitles: [] };
     }
@@ -487,8 +538,13 @@ export class MediaManager {
       // Ignore folder read failures
     }
 
-    // Probe duration, embedded subtitles, and audio streams in ONE fast ffprobe call
+    // Probe duration, codec/10-bit compatibility, embedded subtitles, and audio streams in ONE fast ffprobe call
     const probed = this.probeFileMetadata(id, resolved);
+    const reg = this.files.get(id);
+    if (reg) {
+      reg.needsVideoTranscode = probed.needsVideoTranscode;
+      reg.bitrateBps = probed.bitrateBps;
+    }
     subtitles.push(...probed.subtitles);
     const audioTracks = probed.audioTracks;
 
@@ -558,12 +614,21 @@ export class MediaManager {
     const rawMode = query.mode || (audioIdx !== null ? 'remux' : undefined);
     const isAndroidUa = /Android/i.test(String(req.headers['user-agent'] || ''));
     const isRemote = isRemoteTunnelRequest(req);
+    const isTailscale = isTailscaleRequest(req);
     const isLargeFile = entry.sizeBytes > 400 * 1024 * 1024;
-    // Auto-optimize remote internet tunnel streams & Android MKVs to smooth low-bitrate CFR so free tunnels never buffer!
+    const isHighBitrate = (entry.bitrateBps ?? 0) > 5_000_000 || entry.sizeBytes > 2_000 * 1024 * 1024;
+    // Transcode automatically when:
+    // 1. Source is 10-bit H.264 (Hi10P) or HEVC/non-H.264 (browser cannot hardware-decode in remux!)
+    // 2. Client is Android or on a public internet tunnel (Serveo/Cloudflare)
+    // 3. Client is over Tailscale P2P AND file is a high-bitrate BluRay (>5 Mbps / >2 GB)
+    // Standard <=5 Mbps 8-bit H.264 over Tailscale/LAN/localhost stays zero-CPU instant remux!
+    const isIncompatibleCodec =
+      Boolean(entry.needsVideoTranscode) || /\b(hevc|x265|h\.?265|hi10p?|10[\s._-]?bit)\b/i.test(entry.filePath);
     const shouldAutoTranscode =
       query.force !== '1' &&
       Boolean(this.ffmpegPath) &&
-      ((rawMode === 'remux' && (isAndroidUa || isRemote)) ||
+      (isIncompatibleCodec ||
+        (rawMode === 'remux' && (isAndroidUa || isRemote || (isTailscale && isHighBitrate))) ||
         (!rawMode && isRemote && isLargeFile));
     const mode = shouldAutoTranscode ? 'transcode' : rawMode;
     const is480p = query.quality === '480';
@@ -593,14 +658,21 @@ export class MediaManager {
         '1000000',
       ];
       if (startSec > 0) {
-        // Fast keyframe seek for BOTH remux & transcode so remote tunnels start immediately (<1s, never 502!)
-        args.push('-noaccurate_seek', '-ss', String(startSec));
+        // IMPORTANT: Use -noaccurate_seek ONLY for remux (-c:v copy)!
+        // On transcode (-c:v libx264 + -fps_mode cfr), -noaccurate_seek emits negative PTS and drops ~200 frames!
+        if (mode === 'remux') {
+          args.push('-noaccurate_seek', '-ss', String(startSec));
+        } else {
+          args.push('-ss', String(startSec));
+        }
       }
       args.push(
         '-i',
         entry.filePath,
         '-sn',
         '-dn',
+        '-map_chapters',
+        '-1',
         '-fflags',
         '+discardcorrupt',
         '-avoid_negative_ts',

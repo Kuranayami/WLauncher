@@ -23,6 +23,7 @@ interface InternalRoom {
   hostOnlyControl: boolean;
   waitForBuffering: boolean;
   pausedForBuffering?: boolean;
+  lastAutoResumeAtMs?: number;
   members: Map<string, RoomMember>;
   currentMedia: MediaItem | null;
   queue: MediaItem[];
@@ -526,7 +527,12 @@ export class RoomManager {
     }
     let playback: PlaybackState | undefined;
 
-    if (room.waitForBuffering && isBuffering && room.playback.status === 'playing') {
+    if (
+      room.waitForBuffering &&
+      isBuffering &&
+      room.playback.status === 'playing' &&
+      Date.now() - (room.lastAutoResumeAtMs ?? 0) >= 15000
+    ) {
       room.pausedForBuffering = true;
       room.playback = {
         ...room.playback,
@@ -545,6 +551,7 @@ export class RoomManager {
       const stillBuffering = Array.from(room.members.values()).some((m) => m.isBuffering);
       if (!stillBuffering) {
         room.pausedForBuffering = false;
+        room.lastAutoResumeAtMs = Date.now();
         room.playback = {
           ...room.playback,
           status: 'playing',

@@ -5,7 +5,15 @@ import { promisify } from 'node:util';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import WebTorrent, { type Instance as WebTorrentClient, type Torrent as WebTorrentTorrent, type TorrentFile } from 'webtorrent';
 import type { AudioTrack, MediaItem, SubtitleTrack, TorrentFileInfo, TorrentInfo } from '@wlauncher/shared';
-import { assToVtt, classifyAudioStream, isRemoteTunnelRequest, shiftVttTimestamps, srtToVtt } from './mediaManager.js';
+import {
+  assToVtt,
+  classifyAudioStream,
+  isBrowserIncompatibleVideo,
+  isRemoteTunnelRequest,
+  isTailscaleRequest,
+  shiftVttTimestamps,
+  srtToVtt,
+} from './mediaManager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,7 +45,10 @@ export class TorrentManager {
   private readonly ffmpegPath: string | null;
   private readonly ffprobePath: string | null;
   private readonly port: number;
-  private metaCache = new Map<string, { durationSec?: number; audioTracks?: AudioTrack[] }>();
+  private metaCache = new Map<
+    string,
+    { durationSec?: number; bitrateBps?: number; needsVideoTranscode?: boolean; audioTracks?: AudioTrack[] }
+  >();
   private activeFfmpegByHash = new Map<string, Set<ReturnType<typeof spawn>>>();
 
   constructor(downloadDir: string, ffmpegPath: string | null, ffprobePath: string | null = null, port = 4000) {
@@ -52,6 +63,26 @@ export class TorrentManager {
     });
   }
 
+  private prioritizeWindow(
+    torrent: WebTorrentTorrent,
+    file: TorrentFile,
+    byteOffset: number,
+    windowBytes = 32 * 1024 * 1024
+  ): void {
+    const pieceLen = torrent.pieceLength;
+    const fileOffset = file.offset ?? 0;
+    if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
+    try {
+      const clampedStart = Math.max(0, Math.min(file.length - 1, byteOffset));
+      const clampedEnd = Math.max(clampedStart, Math.min(file.length - 1, clampedStart + windowBytes));
+      const startPiece = Math.floor((fileOffset + clampedStart) / pieceLen);
+      const endPiece = Math.floor((fileOffset + clampedEnd) / pieceLen);
+      torrent.critical(startPiece, endPiece);
+    } catch {
+      // ignore piece range errors
+    }
+  }
+
   private prioritizeFileForStreaming(torrent: WebTorrentTorrent, file: TorrentFile): void {
     file.select();
     const pieceLen = torrent.pieceLength;
@@ -59,7 +90,7 @@ export class TorrentManager {
     if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
     try {
       const firstPiece = Math.floor(offset / pieceLen);
-      const headerPieces = Math.min(Math.ceil((16 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
+      const headerPieces = Math.min(Math.ceil((32 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
       torrent.critical(firstPiece, firstPiece + Math.max(0, headerPieces));
 
       // Also prioritize last ~2 MB (MKV Cues seek table / MP4 moov atom) so seeking works immediately!
@@ -103,7 +134,7 @@ export class TorrentManager {
           '-analyzeduration',
           '1500000',
           '-show_entries',
-          'format=duration:stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default',
+          'format=duration,bit_rate:stream=index,codec_type,codec_name,pix_fmt:stream_tags=language,title:stream_disposition=default',
           '-of',
           'json',
           rawUrl,
@@ -112,19 +143,28 @@ export class TorrentManager {
       );
       if (!stdout) return {};
       const parsed = JSON.parse(stdout) as {
-        format?: { duration?: string };
+        format?: { duration?: string; bit_rate?: string };
         streams?: Array<{
           index: number;
           codec_type?: string;
+          codec_name?: string;
+          pix_fmt?: string;
           tags?: { language?: string; title?: string };
           disposition?: { default?: number };
         }>;
       };
       const rawDur = Number(parsed.format?.duration);
       const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : undefined;
+      const rawBr = Number(parsed.format?.bit_rate);
+      const bitrateBps = Number.isFinite(rawBr) && rawBr > 0 ? Math.round(rawBr) : undefined;
+      let needsVideoTranscode = false;
       const audioTracks: AudioTrack[] = [];
       let audioPos = 0;
       for (const stream of parsed.streams ?? []) {
+        if (stream.codec_type === 'video' && !needsVideoTranscode) {
+          needsVideoTranscode = isBrowserIncompatibleVideo(stream.codec_name, stream.pix_fmt);
+          continue;
+        }
         if (stream.codec_type !== 'audio') continue;
         audioTracks.push(
           classifyAudioStream(
@@ -138,9 +178,11 @@ export class TorrentManager {
       }
       const meta = {
         durationSec,
+        bitrateBps,
+        needsVideoTranscode,
         audioTracks: audioTracks.length > 0 ? audioTracks : undefined,
       };
-      if (meta.durationSec) {
+      if (meta.durationSec || meta.needsVideoTranscode) {
         this.metaCache.set(cacheKey, meta);
       }
       return meta;
@@ -389,14 +431,23 @@ export class TorrentManager {
     const rawMode = isRaw ? undefined : query.mode || (audioIdx !== null ? 'remux' : undefined);
     const isAndroidUa = /Android/i.test(String(req.headers['user-agent'] || ''));
     const isRemote = !isRaw && isRemoteTunnelRequest(req);
+    const isTailscale = !isRaw && isTailscaleRequest(req);
     const isLargeFile = file.length > 400 * 1024 * 1024;
-    // Android MediaCodec & remote public tunnels (Serveo/Cloudflare) auto-upgrade from high-bitrate BluRay remux
-    // to smooth bandwidth-capped zero-B-frame CFR (1.5 Mbps 720p or 850 kbps 480p) unless user forces Original (force=1)!
+    const cachedMeta = this.metaCache.get(`${torrent.infoHash.toLowerCase()}:${fileIndex}`);
+    const nameHintsIncompatible = /\b(hevc|x265|h\.?265|hi10p?|10[\s._-]?bit)\b/i.test(file.name);
+    const isIncompatibleCodec = Boolean(cachedMeta?.needsVideoTranscode) || nameHintsIncompatible;
+    const isHighBitrate = (cachedMeta?.bitrateBps ?? 0) > 5_000_000 || file.length > 2_000 * 1024 * 1024;
+    // Transcode automatically when:
+    // 1. Source is 10-bit H.264 (Hi10P) or HEVC/non-H.264 (browser cannot hardware-decode in remux!)
+    // 2. Client is Android or on a public internet tunnel (Serveo/Cloudflare)
+    // 3. Client is over Tailscale P2P AND file is a high-bitrate BluRay (>5 Mbps / >2 GB)
+    // Standard <=5 Mbps 8-bit H.264 over Tailscale/LAN/localhost stays zero-CPU instant remux!
     const shouldAutoTranscode =
       !isRaw &&
       query.force !== '1' &&
       Boolean(this.ffmpegPath) &&
-      ((rawMode === 'remux' && (isAndroidUa || isRemote)) ||
+      (isIncompatibleCodec ||
+        (rawMode === 'remux' && (isAndroidUa || isRemote || (isTailscale && isHighBitrate))) ||
         (!rawMode && isRemote && isLargeFile));
     const mode = shouldAutoTranscode ? 'transcode' : rawMode;
     const is480p = query.quality === '480';
@@ -460,14 +511,26 @@ export class TorrentManager {
         '1000000'
       );
       if (startSec > 0) {
-        // Always use fast keyframe seek (-noaccurate_seek) for BOTH remux & transcode so remote tunnels start in <1s (never 502!)
-        args.push('-noaccurate_seek', '-ss', String(startSec));
+        // Pre-prioritize the estimated byte region in WebTorrent right away so seek pieces download immediately!
+        if (!useDiskPath && cachedMeta?.durationSec && cachedMeta.durationSec > 0) {
+          const estByte = Math.floor((startSec / cachedMeta.durationSec) * file.length);
+          this.prioritizeWindow(torrent, file, estByte, 32 * 1024 * 1024);
+        }
+        // IMPORTANT: Use -noaccurate_seek ONLY for remux (-c:v copy)!
+        // On transcode (-c:v libx264 + -fps_mode cfr), -noaccurate_seek emits negative PTS and drops ~200 frames!
+        if (mode === 'remux') {
+          args.push('-noaccurate_seek', '-ss', String(startSec));
+        } else {
+          args.push('-ss', String(startSec));
+        }
       }
       args.push(
         '-i',
         useDiskPath ? diskCandidate : rawUrl,
         '-sn',
         '-dn',
+        '-map_chapters',
+        '-1',
         '-fflags',
         '+discardcorrupt',
         '-avoid_negative_ts',
@@ -637,7 +700,19 @@ export class TorrentManager {
         'Access-Control-Allow-Origin': '*',
       });
 
+      // Keep a sliding 32 MB sequential critical lookahead right ahead of the read cursor
+      // so WebTorrent focuses 100% of peer bandwidth on what's playing next instead of random pieces!
+      this.prioritizeWindow(torrent, file, start, 32 * 1024 * 1024);
+      let cursorByte = start;
+      let lastPrioritizedByte = start;
       const stream = file.createReadStream({ start, end });
+      stream.on('data', (chunk: Buffer) => {
+        cursorByte += chunk.length;
+        if (cursorByte - lastPrioritizedByte >= 4 * 1024 * 1024) {
+          lastPrioritizedByte = cursorByte;
+          this.prioritizeWindow(torrent, file, cursorByte, 32 * 1024 * 1024);
+        }
+      });
       stream.pipe(reply.raw);
       stream.on('error', () => {
         if (!reply.raw.writableEnded) reply.raw.end();
@@ -650,7 +725,17 @@ export class TorrentManager {
         'Content-Type': mimeType,
         'Access-Control-Allow-Origin': '*',
       });
+      this.prioritizeWindow(torrent, file, 0, 32 * 1024 * 1024);
+      let cursorByte = 0;
+      let lastPrioritizedByte = 0;
       const stream = file.createReadStream();
+      stream.on('data', (chunk: Buffer) => {
+        cursorByte += chunk.length;
+        if (cursorByte - lastPrioritizedByte >= 4 * 1024 * 1024) {
+          lastPrioritizedByte = cursorByte;
+          this.prioritizeWindow(torrent, file, cursorByte, 32 * 1024 * 1024);
+        }
+      });
       stream.pipe(reply.raw);
       stream.on('error', () => {
         if (!reply.raw.writableEnded) reply.raw.end();

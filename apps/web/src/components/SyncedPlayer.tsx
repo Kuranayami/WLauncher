@@ -276,16 +276,21 @@ export function SyncedPlayer({
     []
   );
 
-  // Detect if connected through an external internet tunnel (Serveo / Cloudflare / lhr.life / ngrok)
-  // rather than localhost or home LAN Wi-Fi
+  // Detect if connected through an external public internet tunnel (Serveo / Cloudflare / lhr.life / ngrok)
+  // rather than localhost, home LAN Wi-Fi, or direct P2P Tailscale (100.64.0.0/10 / *.ts.net)
   const isRemoteTunnel = useMemo(() => {
     try {
       const target = getApiBaseUrl(serverUrl) || window.location.origin;
       const host = new URL(target).hostname.toLowerCase();
+      const tailscaleMatch = host.match(/^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+      const isTailscaleIp =
+        Boolean(tailscaleMatch) && Number(tailscaleMatch![1]) >= 64 && Number(tailscaleMatch![1]) <= 127;
       if (
         host === 'localhost' ||
         host === '127.0.0.1' ||
         host === '[::1]' ||
+        host.endsWith('.ts.net') ||
+        isTailscaleIp ||
         /^10\./.test(host) ||
         /^192\.168\./.test(host) ||
         /^172\.(1[6-9]|2\d|3[01])\./.test(host)
@@ -731,8 +736,8 @@ export function SyncedPlayer({
       const stalledSec = (now - lastProgressRef.current.atMs) / 1000;
       const sinceLastAutoJumpSec = (now - lastAutoStreamSeekAtRef.current) / 1000;
 
-      // If stream completely froze/stalled for > 9s on slow internet, cleanly reconnect at live time once
-      if (isServerSeekStream && stalledSec > 9 && sinceLastAutoJumpSec >= 10) {
+      // Only reconnect if stream genuinely froze for > 20s AND cooldown (25s) passed — never kill a healthy buffer!
+      if (isServerSeekStream && stalledSec > 20 && sinceLastAutoJumpSec >= 25) {
         lastProgressRef.current = { time: 0, atMs: now };
         setSyncBadge({ label: 'Reconnecting…', ok: false });
         triggerServerStreamJump(expected, true, true);
@@ -771,16 +776,16 @@ export function SyncedPlayer({
         if (absDrift < 0.25) {
           if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
           setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
-        } else if (absDrift <= (isMobileDevice ? 3.5 : 6)) {
+        } else if (absDrift <= (isMobileDevice ? 8 : 12)) {
           // Smooth speed catch-up without restarting FFmpeg!
-          // With zero-B-frame CFR on mobile, 0.94x-1.08x catches up within seconds with zero lip-sync drift.
+          // With zero-B-frame CFR, gentle speed catch-up syncs cleanly with zero re-buffering or FFmpeg restarts.
           let factor = 1;
           if (isMobileDevice) {
-            factor = driftSec < 0 ? (absDrift > 1.5 ? 1.08 : 1.04) : absDrift > 1.5 ? 0.93 : 0.96;
+            factor = driftSec < 0 ? (absDrift > 2 ? 1.1 : 1.05) : absDrift > 2 ? 0.92 : 0.96;
           } else if (driftSec < 0) {
-            factor = absDrift > 2.5 ? 1.2 : absDrift > 1.0 ? 1.12 : 1.06;
+            factor = absDrift > 4 ? 1.25 : absDrift > 1.5 ? 1.14 : 1.06;
           } else {
-            factor = absDrift > 2.5 ? 0.82 : absDrift > 1.0 ? 0.9 : 0.94;
+            factor = absDrift > 4 ? 0.8 : absDrift > 1.5 ? 0.88 : 0.94;
           }
           const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
           if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
@@ -788,13 +793,13 @@ export function SyncedPlayer({
             label: driftSec < 0 ? `Catching up (${absDrift.toFixed(1)}s)` : `Syncing (${absDrift.toFixed(1)}s)`,
             ok: true,
           });
-        } else if (sinceLastAutoJumpSec >= 10) {
-          // > 3.5s (mobile) or > 6s (desktop) away -> one clean lead-compensated jump straight to live time!
+        } else if (sinceLastAutoJumpSec >= 25) {
+          // > 8s (mobile) or > 12s (desktop) away -> one clean lead-compensated jump straight to live time!
           setSyncBadge({ label: 'Syncing to live…', ok: false });
           triggerServerStreamJump(expected, true, true);
         } else {
           // Inside cooldown window -> keep gentle rate until cooldown finishes so it NEVER loops or desyncs
-          const fallbackFactor = isMobileDevice ? 1.08 : 1.2;
+          const fallbackFactor = isMobileDevice ? 1.1 : 1.25;
           video.playbackRate = Math.min(2, Number((baseRate * fallbackFactor).toFixed(2)));
           setSyncBadge({ label: `Catching up (${absDrift.toFixed(1)}s)`, ok: true });
         }
@@ -1082,6 +1087,9 @@ export function SyncedPlayer({
               }
               if (playback.status === 'playing') {
                 v.play().catch(() => setAutoplayBlocked(true));
+              } else {
+                isLocallyBufferingRef.current = false;
+                onBufferingChange(false, undefined, true);
               }
             }}
             onDurationChange={(e) => {
@@ -1101,14 +1109,14 @@ export function SyncedPlayer({
               const v = e.currentTarget;
               if (waitingTimerRef.current) window.clearTimeout(waitingTimerRef.current);
               waitingTimerRef.current = window.setTimeout(() => {
-                // Only report buffering if the room is actually playing AND the video is genuinely starved
+                // Only report buffering if the room is actually playing AND the video is genuinely starved for 3.5s
                 if (playbackStatusRef.current !== 'playing') return;
                 const end = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
                 const ahead = end - v.currentTime;
-                if (v.readyState >= 3 && ahead >= 2) return;
+                if (v.readyState >= 3 && ahead >= 1.5) return;
                 isLocallyBufferingRef.current = true;
                 onBufferingChange(true);
-              }, 1500);
+              }, 3500);
             }}
             onPause={() => {
               if (waitingTimerRef.current) {
