@@ -633,17 +633,25 @@ export class MediaManager {
     const mode = shouldAutoTranscode ? 'transcode' : rawMode;
     const is480p = query.quality === '480';
     const is720p = query.quality === '720';
-    // Default remote tunnel & Android transcode to crisp 1080p Full HD (~3.2 Mbps superfast CABAC — sharp like Crunchyroll/Netflix!)
+    // Adaptive bitrate: fit safely under Serveo/Cloudflare's ~2.5 Mbps pipe while keeping full 3.2 Mbps on LAN/Tailscale!
     const scaleFilter = is480p
       ? 'scale=-2:min(480\\,ih)'
       : is720p
         ? 'scale=-2:min(720\\,ih)'
         : 'scale=-2:min(1080\\,ih)';
-    const preset = is480p ? 'ultrafast' : 'superfast';
-    const maxRate = is480p ? '900k' : is720p ? '1800k' : '3200k';
-    const bufSize = is480p ? '1800k' : is720p ? '3600k' : '6400k';
-    const crf = is480p ? '26' : is720p ? '23' : '21';
-    const audioBitrate = is480p ? '96k' : is720p ? '128k' : '160k';
+    const preset = is480p ? 'ultrafast' : isRemote ? 'veryfast' : 'superfast';
+    const maxRate = is480p
+      ? isRemote ? '700k' : '900k'
+      : is720p
+        ? isRemote ? '1200k' : '1800k'
+        : isRemote ? '1850k' : '3200k';
+    const bufSize = is480p
+      ? isRemote ? '1400k' : '1800k'
+      : is720p
+        ? isRemote ? '2400k' : '3600k'
+        : isRemote ? '3700k' : '6400k';
+    const crf = is480p ? '26' : is720p ? (isRemote ? '24' : '23') : isRemote ? '24' : '21';
+    const audioBitrate = is480p ? '96k' : is720p || isRemote ? '128k' : '160k';
 
     if ((mode === 'remux' || mode === 'transcode') && this.ffmpegPath) {
       const parsedStart = Number(query.start ?? 0);
@@ -762,6 +770,7 @@ export class MediaManager {
 
       const ff = spawn(this.ffmpegPath, args, { windowsHide: true });
       reply.hijack();
+      reply.raw.socket?.setNoDelay(true);
       reply.raw.writeHead(200, {
         'Content-Type': 'video/mp4',
         'Cache-Control': 'no-store',

@@ -276,6 +276,22 @@ export function SyncedPlayer({
     []
   );
 
+  // Detect if viewer is on a separate device/network from the host PC (Tailscale, Serveo, Cloudflare, LAN, Android).
+  // Non-local viewers intentionally sit ~2.5s behind the host so they always maintain a smooth buffer cushion
+  // while keeping their own video, voice, and music 100% in lip-sync!
+  const isNonLocalViewer = useMemo(() => {
+    try {
+      const target = getApiBaseUrl(serverUrl) || window.location.origin;
+      const host = new URL(target).hostname.toLowerCase();
+      return host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]';
+    } catch {
+      return false;
+    }
+  }, [serverUrl]);
+
+  // Smooth buffer cushion (seconds behind host) for non-local viewers so playback never starves its buffer
+  const syncDelaySec = isNonLocalViewer ? 2.5 : 0;
+
   // Detect if connected through an external public internet tunnel (Serveo / Cloudflare / lhr.life / ngrok)
   // rather than localhost, home LAN Wi-Fi, or direct P2P Tailscale (100.64.0.0/10 / *.ts.net)
   const isRemoteTunnel = useMemo(() => {
@@ -324,9 +340,10 @@ export function SyncedPlayer({
       (isRemoteTunnel || media!.streamUrl.includes('mode=remux') || media!.streamUrl.includes('mode=transcode'));
 
     const expectedAtJoin = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
-    if (willUseServerSeek && Number.isFinite(expectedAtJoin) && expectedAtJoin > 3) {
-      const lead = playback.status === 'playing' ? measuredLeadSecRef.current : 0;
-      const startSec = Math.max(0, Math.floor(expectedAtJoin + lead));
+    const targetAtJoin = Math.max(0, expectedAtJoin - (playback.status === 'playing' ? syncDelaySec : 0));
+    if (willUseServerSeek && Number.isFinite(targetAtJoin) && targetAtJoin > 3) {
+      const lead = playback.status === 'playing' ? Math.min(2, measuredLeadSecRef.current) : 0;
+      const startSec = Math.max(0, Math.floor(targetAtJoin + lead));
       setStreamStartOffset(startSec);
       setCurrentTime(startSec);
       setIsSeekingStream(true);
@@ -334,7 +351,7 @@ export function SyncedPlayer({
       lastAutoStreamSeekAtRef.current = Date.now();
     } else {
       setStreamStartOffset(0);
-      setCurrentTime(Math.max(0, expectedAtJoin || 0));
+      setCurrentTime(Math.max(0, targetAtJoin || 0));
       setIsSeekingStream(false);
       streamRequestedAtRef.current = Date.now();
     }
@@ -624,8 +641,9 @@ export function SyncedPlayer({
   };
 
   const triggerServerStreamJump = (expectedSec: number, isPlaying: boolean, markAutoCooldown: boolean) => {
-    const lead = isPlaying ? measuredLeadSecRef.current : 0;
-    const rawTarget = Math.max(0, Math.floor(expectedSec + lead));
+    const delayedTarget = Math.max(0, expectedSec - (isPlaying ? syncDelaySec : 0));
+    const lead = isPlaying ? Math.min(2, measuredLeadSecRef.current) : 0;
+    const rawTarget = Math.max(0, Math.floor(delayedTarget + lead));
     const clamped = totalDuration > 0 ? Math.min(Math.max(0, Math.floor(totalDuration - 2)), rawTarget) : rawTarget;
     streamRequestedAtRef.current = Date.now();
     if (markAutoCooldown) {
@@ -645,16 +663,17 @@ export function SyncedPlayer({
     lastPlaybackUpdatedAtRef.current = playback.updatedAtMs;
 
     const expected = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
+    const targetPos = Math.max(0, expected - (playback.status === 'playing' ? syncDelaySec : 0));
     isApplyingSyncRef.current = true;
 
-    if (Number.isFinite(expected)) {
+    if (Number.isFinite(targetPos)) {
       if (isServerSeekStream) {
         const realCurrent = streamStartOffset + video.currentTime;
-        const drift = Math.abs(realCurrent - expected);
-        const localTarget = expected - streamStartOffset;
+        const drift = Math.abs(realCurrent - targetPos);
+        const localTarget = targetPos - streamStartOffset;
 
         if (video.readyState >= 1 && isLocalTimeBuffered(video, localTarget)) {
-          if (drift > 0.75) {
+          if (drift > (isNonLocalViewer ? 2.0 : 0.75)) {
             try {
               video.currentTime = Math.max(0, localTarget);
             } catch {
@@ -663,10 +682,9 @@ export function SyncedPlayer({
           }
         } else if (isExplicitRoomUpdate) {
           // Explicit room Seek/Play/Pause event:
-          // - When pausing: don't kill/restart FFmpeg unless paused point is > 5s away (prevents stop-looping!)
-          // - When playing/seeking: only restart FFmpeg if > 5s away from current stream position
-          const jumpThreshold = playback.status === 'paused' ? 5 : 5;
-          const deltaFromStream = Math.abs(expected - realCurrent);
+          // - Don't kill/restart FFmpeg unless target is > 6s away (keeps warm buffer intact on Pause/Resume!)
+          const jumpThreshold = 6;
+          const deltaFromStream = Math.abs(targetPos - realCurrent);
           if (deltaFromStream > jumpThreshold) {
             triggerServerStreamJump(expected, playback.status === 'playing', true);
             isApplyingSyncRef.current = false;
@@ -674,10 +692,10 @@ export function SyncedPlayer({
           }
         }
       } else {
-        const drift = Math.abs(video.currentTime - expected);
-        if (drift > 0.45) {
+        const drift = Math.abs(video.currentTime - targetPos);
+        if (drift > (isNonLocalViewer ? 1.5 : 0.45)) {
           try {
-            video.currentTime = expected;
+            video.currentTime = targetPos;
           } catch {
             // video metadata not loaded yet
           }
@@ -721,6 +739,7 @@ export function SyncedPlayer({
 
       const now = Date.now();
       const expected = computeExpectedPositionSec(playback, now, clockOffsetRef.current);
+      const targetPos = Math.max(0, expected - syncDelaySec);
       const baseRate = playback.playbackRate || 1;
 
       // 1. Recover if OS/network paused the video unexpectedly while room is playing
@@ -736,8 +755,8 @@ export function SyncedPlayer({
       const stalledSec = (now - lastProgressRef.current.atMs) / 1000;
       const sinceLastAutoJumpSec = (now - lastAutoStreamSeekAtRef.current) / 1000;
 
-      // Only reconnect if stream genuinely froze for > 20s AND cooldown (25s) passed — never kill a healthy buffer!
-      if (isServerSeekStream && stalledSec > 20 && sinceLastAutoJumpSec >= 25) {
+      // Only reconnect if stream genuinely froze for > 22s AND cooldown (30s) passed — never kill a healthy buffer!
+      if (isServerSeekStream && stalledSec > 22 && sinceLastAutoJumpSec >= 30) {
         lastProgressRef.current = { time: 0, atMs: now };
         setSyncBadge({ label: 'Reconnecting…', ok: false });
         triggerServerStreamJump(expected, true, true);
@@ -749,16 +768,20 @@ export function SyncedPlayer({
         return;
       }
 
+      const bufferedEnd = video.buffered.length > 0 ? video.buffered.end(video.buffered.length - 1) : 0;
+      const bufferedAhead = Math.max(0, bufferedEnd - video.currentTime);
       const realTime = (isServerSeekStream ? streamStartOffset : 0) + video.currentTime;
-      const driftSec = realTime - expected; // negative = behind room, positive = ahead of room
+      const driftSec = realTime - targetPos; // negative = behind smooth target, positive = ahead
       const absDrift = Math.abs(driftSec);
       const ms = Math.round(absDrift * 1000);
 
       if (isServerSeekStream) {
-        // Server-side FFmpeg stream: NEVER restart in a loop!
-        // First check if target is already in browser buffer (instant 0ms seek)
-        const localTarget = expected - streamStartOffset;
-        if (absDrift > 1.5 && isLocalTimeBuffered(video, localTarget)) {
+        // Server-side FFmpeg stream: NEVER drain buffer or restart in a loop!
+        const localTarget = targetPos - streamStartOffset;
+        const comfortZoneSec = isNonLocalViewer ? 2.0 : 0.35;
+        const maxRateWindowSec = isMobileDevice ? 12 : 18;
+
+        if (absDrift > 2.5 && isLocalTimeBuffered(video, localTarget)) {
           isApplyingSyncRef.current = true;
           try {
             video.currentTime = Math.max(0, localTarget);
@@ -766,54 +789,72 @@ export function SyncedPlayer({
             // ignore
           }
           video.playbackRate = baseRate;
-          setSyncBadge({ label: 'Synced', ok: true });
+          setSyncBadge({ label: isNonLocalViewer ? 'In Sync (Smooth)' : 'Synced', ok: true });
           window.setTimeout(() => {
             isApplyingSyncRef.current = false;
           }, 250);
           return;
         }
 
-        if (absDrift < 0.25) {
+        if (absDrift <= comfortZoneSec) {
           if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
-          setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
-        } else if (absDrift <= (isMobileDevice ? 8 : 12)) {
-          // Smooth speed catch-up without restarting FFmpeg!
-          // With zero-B-frame CFR, gentle speed catch-up syncs cleanly with zero re-buffering or FFmpeg restarts.
+          setSyncBadge({
+            label: isNonLocalViewer ? 'In Sync (Smooth)' : `In Sync ±${ms}ms`,
+            ok: true,
+          });
+        } else if (absDrift <= maxRateWindowSec) {
+          // CRITICAL: Never speed up if bufferedAhead < 5s — speeding up on a thin buffer causes instant buffering!
+          if (driftSec < 0 && bufferedAhead < 5) {
+            if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
+            setSyncBadge({ label: 'Smooth Buffer', ok: true });
+            return;
+          }
+          // Gentle, buffer-safe speed nudge (max 1.08x — never 1.25x!)
           let factor = 1;
-          if (isMobileDevice) {
-            factor = driftSec < 0 ? (absDrift > 2 ? 1.1 : 1.05) : absDrift > 2 ? 0.92 : 0.96;
-          } else if (driftSec < 0) {
-            factor = absDrift > 4 ? 1.25 : absDrift > 1.5 ? 1.14 : 1.06;
+          if (driftSec < 0) {
+            factor = absDrift > 5 ? 1.08 : 1.04;
           } else {
-            factor = absDrift > 4 ? 0.8 : absDrift > 1.5 ? 0.88 : 0.94;
+            factor = absDrift > 5 ? 0.92 : 0.96;
           }
           const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
           if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
           setSyncBadge({
-            label: driftSec < 0 ? `Catching up (${absDrift.toFixed(1)}s)` : `Syncing (${absDrift.toFixed(1)}s)`,
+            label: driftSec < 0 ? `Smoothing (${absDrift.toFixed(1)}s)` : `Syncing (${absDrift.toFixed(1)}s)`,
             ok: true,
           });
-        } else if (sinceLastAutoJumpSec >= 25) {
-          // > 8s (mobile) or > 12s (desktop) away -> one clean lead-compensated jump straight to live time!
+        } else if (sinceLastAutoJumpSec >= 30) {
+          // > 12s (mobile) or > 18s (desktop) away -> one clean jump straight to smooth target!
           setSyncBadge({ label: 'Syncing to live…', ok: false });
           triggerServerStreamJump(expected, true, true);
         } else {
-          // Inside cooldown window -> keep gentle rate until cooldown finishes so it NEVER loops or desyncs
-          const fallbackFactor = isMobileDevice ? 1.1 : 1.25;
-          video.playbackRate = Math.min(2, Number((baseRate * fallbackFactor).toFixed(2)));
-          setSyncBadge({ label: `Catching up (${absDrift.toFixed(1)}s)`, ok: true });
+          // Inside cooldown window -> hold 1.00x if buffer is thin, else gentle 1.06x
+          const nextRate = driftSec < 0 && bufferedAhead < 5 ? baseRate : Number((baseRate * 1.06).toFixed(2));
+          if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
+          setSyncBadge({ label: `Smoothing (${absDrift.toFixed(1)}s)`, ok: true });
         }
         return;
       }
 
-      // Direct HTTP Byte-Range stream (native MP4/WebM): fast native seek
-      const correction = calculateDriftCorrection(realTime, expected, baseRate);
+      // Direct HTTP Byte-Range stream (native MP4/WebM): buffer-safe sync
+      if (isNonLocalViewer && absDrift <= 1.8) {
+        if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
+        setSyncBadge({ label: 'In Sync (Smooth)', ok: true });
+        return;
+      }
+      const correction = calculateDriftCorrection(realTime, targetPos, baseRate);
       if (correction.action === 'none') {
         if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
-        setSyncBadge({ label: `In Sync ±${ms}ms`, ok: true });
+        setSyncBadge({ label: isNonLocalViewer ? 'In Sync (Smooth)' : `In Sync ±${ms}ms`, ok: true });
       } else if (correction.action === 'rate') {
-        video.playbackRate = correction.suggestedRate;
-        setSyncBadge({ label: `Catching up (${ms}ms)`, ok: true });
+        if (driftSec < 0 && bufferedAhead < 5) {
+          if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
+          setSyncBadge({ label: 'Smooth Buffer', ok: true });
+        } else {
+          const gentleRate =
+            driftSec < 0 ? Math.min(correction.suggestedRate, baseRate * 1.06) : Math.max(correction.suggestedRate, baseRate * 0.94);
+          video.playbackRate = Number(gentleRate.toFixed(2));
+          setSyncBadge({ label: `Smoothing (${ms}ms)`, ok: true });
+        }
       } else {
         isApplyingSyncRef.current = true;
         try {

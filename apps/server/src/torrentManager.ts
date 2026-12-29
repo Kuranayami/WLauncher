@@ -69,6 +69,8 @@ export class TorrentManager {
     byteOffset: number,
     windowBytes = 32 * 1024 * 1024
   ): void {
+    // Already 100% downloaded on disk — never push duplicate WebTorrent selection ranges or burn Node CPU!
+    if (file.progress >= 0.999) return;
     const pieceLen = torrent.pieceLength;
     const fileOffset = file.offset ?? 0;
     if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
@@ -84,6 +86,8 @@ export class TorrentManager {
   }
 
   private prioritizeFileForStreaming(torrent: WebTorrentTorrent, file: TorrentFile): void {
+    // Already 100% downloaded on disk — skip file.select()/critical() so WebTorrent stays completely idle!
+    if (file.progress >= 0.999) return;
     file.select();
     const pieceLen = torrent.pieceLength;
     const offset = file.offset ?? 0;
@@ -452,17 +456,28 @@ export class TorrentManager {
     const mode = shouldAutoTranscode ? 'transcode' : rawMode;
     const is480p = query.quality === '480';
     const is720p = query.quality === '720';
-    // Default remote tunnel & Android transcode to crisp 1080p Full HD (~3.2 Mbps superfast CABAC — sharp like Crunchyroll/Netflix!)
+    // Adaptive bitrate:
+    // - Public internet tunnels (Serveo/Cloudflare ~2.2-2.5 Mbps real pipe): crisp 1080p at 1.85 Mbps veryfast CRF 24
+    //   so the client's buffer GROWS steadily instead of starving!
+    // - Localhost / LAN / Tailscale P2P: crisp full 1080p at 3.2 Mbps superfast CRF 21!
     const scaleFilter = is480p
       ? 'scale=-2:min(480\\,ih)'
       : is720p
         ? 'scale=-2:min(720\\,ih)'
         : 'scale=-2:min(1080\\,ih)';
-    const preset = is480p ? 'ultrafast' : 'superfast';
-    const maxRate = is480p ? '900k' : is720p ? '1800k' : '3200k';
-    const bufSize = is480p ? '1800k' : is720p ? '3600k' : '6400k';
-    const crf = is480p ? '26' : is720p ? '23' : '21';
-    const audioBitrate = is480p ? '96k' : is720p ? '128k' : '160k';
+    const preset = is480p ? 'ultrafast' : isRemote ? 'veryfast' : 'superfast';
+    const maxRate = is480p
+      ? isRemote ? '700k' : '900k'
+      : is720p
+        ? isRemote ? '1200k' : '1800k'
+        : isRemote ? '1850k' : '3200k';
+    const bufSize = is480p
+      ? isRemote ? '1400k' : '1800k'
+      : is720p
+        ? isRemote ? '2400k' : '3600k'
+        : isRemote ? '3700k' : '6400k';
+    const crf = is480p ? '26' : is720p ? (isRemote ? '24' : '23') : isRemote ? '24' : '21';
+    const audioBitrate = is480p ? '96k' : is720p || isRemote ? '128k' : '160k';
     const ext = path.extname(file.name).toLowerCase();
     const mimeType = MIME_MAP[ext] ?? 'application/octet-stream';
 
@@ -628,6 +643,7 @@ export class TorrentManager {
       set.add(ff);
 
       reply.hijack();
+      reply.raw.socket?.setNoDelay(true);
       reply.raw.writeHead(200, {
         'Content-Type': 'video/mp4',
         'Cache-Control': 'no-store',
