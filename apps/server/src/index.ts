@@ -813,6 +813,9 @@ async function main() {
         socket.emit('room:error', res.error);
         return;
       }
+      if (res.members) {
+        io.to(cmd.roomId).emit('room:members', res.members);
+      }
       if (res.playback) {
         io.to(cmd.roomId).emit('playback:sync', res.playback, Date.now());
       }

@@ -347,7 +347,7 @@ export function RoomSidebar({
                       </p>
                       <p className="text-[10px] text-slate-500">
                         {m.isBuffering
-                          ? m.bufferProgress !== undefined
+                          ? m.bufferProgress !== undefined && m.bufferProgress > 0
                             ? `Preloading ${m.bufferProgress}%...`
                             : 'Buffering...'
                           : m.readyToPlay && currentRoom.currentMedia

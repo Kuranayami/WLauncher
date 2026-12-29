@@ -486,12 +486,14 @@ export function SyncedPlayer({
     const runPreload = async () => {
       try {
         setPreloadState({ status: 'loading', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
-        onBufferingChange(true, 0, false);
+        onBufferingChange(true, undefined, false);
 
+        const headerTimer = window.setTimeout(() => controller.abort(), 8000);
         const res = await fetch(networkStreamUrl, { signal: controller.signal });
+        window.clearTimeout(headerTimer);
         if (!res.ok || !res.body) {
           setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
-          onBufferingChange(false, 0, true);
+          onBufferingChange(false, undefined, true);
           return;
         }
 

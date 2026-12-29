@@ -454,7 +454,7 @@ export class RoomManager {
   handlePlaybackCommand(
     socketId: string,
     cmd: PlaybackCommand
-  ): { playback?: PlaybackState; error?: string } {
+  ): { playback?: PlaybackState; members?: RoomMember[]; error?: string } {
     const room = this.rooms.get(cmd.roomId);
     if (!room) return { error: 'Room not found.' };
     if (!this.canControl(room, socketId)) {
@@ -469,9 +469,18 @@ export class RoomManager {
         : room.playback.playbackRate;
 
     let nextStatus = room.playback.status;
+    let clearedAnyBuffering = false;
     if (cmd.action === 'play') {
       nextStatus = 'playing';
       room.pausedForBuffering = false;
+      // Clear any stale buffering flags so host Play always unsticks paused-buffering clients
+      for (const m of room.members.values()) {
+        if (m.isBuffering) {
+          m.isBuffering = false;
+          m.bufferProgress = undefined;
+          clearedAnyBuffering = true;
+        }
+      }
     }
     if (cmd.action === 'pause') {
       nextStatus = 'paused';
@@ -487,7 +496,10 @@ export class RoomManager {
       updatedBy: member.name,
     };
 
-    return { playback: room.playback };
+    return {
+      playback: room.playback,
+      members: clearedAnyBuffering ? Array.from(room.members.values()) : undefined,
+    };
   }
 
   setBuffering(
