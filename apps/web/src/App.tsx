@@ -120,6 +120,10 @@ export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>(initialSavedSession?.activeNav || 'watch');
   const [showLeftSidebar, setShowLeftSidebar] = useState(true);
   const [showChat, setShowChat] = useState(true);
+  const [cinemaFocus, setCinemaFocus] = useState(false);
+  const toggleCinemaFocus = useCallback(() => {
+    setCinemaFocus((v) => !v);
+  }, []);
   const [mobileDrawer, setMobileDrawer] = useState<'none' | 'rooms' | 'chat'>('none');
   const [stageMode, setStageMode] = useState<'cinema' | 'call-grid'>('cinema');
   const [voiceDucking, setVoiceDucking] = useState(true);
@@ -128,15 +132,6 @@ export default function App() {
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [activeThemeId, setActiveThemeId] = useState<ThemeId>(() => getSavedThemeId());
-  const [currentVideoTimeSec, setCurrentVideoTimeSec] = useState(0);
-  const lastWholeSecRef = useRef(-1);
-  const handleTimeUpdateThrottled = useCallback((sec: number) => {
-    const whole = Math.floor(sec);
-    if (whole !== lastWholeSecRef.current) {
-      lastWholeSecRef.current = whole;
-      setCurrentVideoTimeSec(whole);
-    }
-  }, []);
   const isDesktop = useMemo(() => isTauriDesktop(), []);
   const [seekTrigger, setSeekTrigger] = useState<{ seq: number; sec: number } | null>(null);
   const [watchlist, setWatchlist] = useState<WatchlistEntry[]>([]);
@@ -516,8 +511,9 @@ export default function App() {
 
       {/* Main Workspace with Far-Left Discord + Seanime Navigation Rail */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Far-Left Icon Rail (Desktop & Tablet) */}
-        <nav className="hidden sm:flex w-16 wl-bg-rail border-r flex-col items-center py-3 justify-between shrink-0">
+        {/* Far-Left Icon Rail (Desktop & Tablet) — hidden cleanly in Cinema Focus mode */}
+        {!cinemaFocus && (
+          <nav className="hidden sm:flex w-16 wl-bg-rail border-r flex-col items-center py-3 justify-between shrink-0">
           <div className="flex flex-col items-center gap-2.5">
             {/* WLauncher Brand Mark */}
             <button
@@ -600,9 +596,10 @@ export default function App() {
             </button>
           </div>
         </nav>
+        )}
 
-        {/* Room Sidebar (shown in Watch mode) */}
-        {activeNav === 'watch' && showLeftSidebar && (
+        {/* Room Sidebar (shown in Watch mode unless Cinema Focus is active) */}
+        {activeNav === 'watch' && showLeftSidebar && !cinemaFocus && (
           <div className="w-60 shrink-0 hidden md:block h-full">
             <RoomSidebar
               rooms={rooms}
@@ -735,7 +732,8 @@ export default function App() {
                     onNextInQueue={playNextInQueue}
                     onAddSubtitle={addSubtitle}
                     onSendReaction={sendReaction}
-                    onTimeUpdateExternal={handleTimeUpdateThrottled}
+                    cinemaFocus={cinemaFocus}
+                    onToggleCinemaFocus={toggleCinemaFocus}
                     seekTriggerSec={seekTrigger}
                   />
                 </div>
@@ -798,13 +796,12 @@ export default function App() {
           </div>
         </main>
 
-        {/* Right Sidebar: Live Chat */}
-        {showChat && (
+        {/* Right Sidebar: Live Chat (hidden cleanly in Cinema Focus mode) */}
+        {showChat && !cinemaFocus && (
           <div className="w-72 lg:w-80 shrink-0 h-full hidden sm:block">
             <ChatPanel
               roomName={room.name}
               messages={room.messages}
-              currentVideoTimeSec={currentVideoTimeSec}
               hasMedia={Boolean(room.currentMedia)}
               onSendMessage={sendChat}
               onSendReaction={sendReaction}
@@ -921,7 +918,6 @@ export default function App() {
               <ChatPanel
                 roomName={room.name}
                 messages={room.messages}
-                currentVideoTimeSec={currentVideoTimeSec}
                 hasMedia={Boolean(room.currentMedia)}
                 onSendMessage={sendChat}
                 onSendReaction={sendReaction}

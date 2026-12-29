@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -14,11 +16,12 @@ import type {
   ServerToClientEvents,
 } from '@wlauncher/shared';
 import { RoomManager } from './roomManager.js';
-import { MediaManager, SAMPLE_MEDIA } from './mediaManager.js';
+import { MediaManager, SAMPLE_MEDIA, isRemoteTunnelRequest } from './mediaManager.js';
 import { TunnelManager } from './tunnelManager.js';
 import { CatalogManager } from './catalogManager.js';
 import { TorrentManager } from './torrentManager.js';
 import { ProviderManager } from './providerManager.js';
+import { HlsManager, parseHlsQuality } from './hlsManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -129,6 +132,7 @@ async function main() {
     PORT
   );
   const providerManager = new ProviderManager(DATA_DIR);
+  const hlsManager = new HlsManager(DATA_DIR, mediaManager.ffmpegPath);
 
   // --- REST API ---
 
@@ -142,6 +146,176 @@ async function main() {
       hostIsLocalRequest: isLocalHostRequest(req.ip, req.headers),
     };
     return info;
+  });
+
+  // Live Engine Performance Telemetry (consumed by the optional "Stats for Nerds" HUD in the player)
+  app.get('/api/engine/stats', async () => {
+    const mem = process.memoryUsage();
+    const torrents = torrentManager.listTorrents();
+    const rooms = roomManager.listSummaries();
+    return {
+      uptimeSec: Math.round(process.uptime()),
+      memoryMB: Math.round(mem.rss / (1024 * 1024)),
+      heapMB: Math.round(mem.heapUsed / (1024 * 1024)),
+      hls: hlsManager.getStats(),
+      torrents: {
+        count: torrents.length,
+        activeDownloadKBps: Math.round(
+          torrents.reduce((sum, t) => sum + (t.downloadSpeed || 0), 0) / 1024
+        ),
+      },
+      totalMembers: rooms.reduce((sum, r) => sum + r.memberCount, 0),
+    };
+  });
+
+  // --- 1-Click Localhost Windows 11 In-Place App Updater (with live % progress + silent install + auto-relaunch) ---
+  const ALLOWED_UPDATE_URL_RE = /^https:\/\/github\.com\/Kuranayami\/WLauncher\/releases\/download\/[^\s"'<>]+\.exe$/i;
+  let appUpdateState: {
+    status: 'idle' | 'downloading' | 'installing' | 'error';
+    progress: number;
+    downloadedMB: number;
+    totalMB: number;
+    message?: string;
+  } = { status: 'idle', progress: 0, downloadedMB: 0, totalMB: 0 };
+
+  app.get('/api/app/update-progress', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Localhost only.' });
+    }
+    return appUpdateState;
+  });
+
+  app.post('/api/app/install-update', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop app can install updates.' });
+    }
+    if (process.platform !== 'win32') {
+      return reply.code(400).send({ error: 'In-app automatic installer is only supported on Windows 11.' });
+    }
+    const body = req.body as { url?: string };
+    const url = String(body?.url || '').trim();
+    if (!ALLOWED_UPDATE_URL_RE.test(url)) {
+      return reply.code(400).send({ error: 'Invalid or untrusted update download URL.' });
+    }
+    if (appUpdateState.status === 'downloading' || appUpdateState.status === 'installing') {
+      return appUpdateState;
+    }
+
+    appUpdateState = { status: 'downloading', progress: 1, downloadedMB: 0, totalMB: 0, message: 'Starting download...' };
+
+    // Download & apply asynchronously while client polls /api/app/update-progress for live % updates
+    void (async () => {
+      const destExe = path.join(os.tmpdir(), 'WLauncher-update-setup.exe');
+      const helperCmd = path.join(os.tmpdir(), 'wlauncher-apply-update.cmd');
+      try {
+        try { fs.rmSync(destExe, { force: true }); } catch {}
+
+        const res = await fetch(url, {
+          redirect: 'follow',
+          headers: { 'User-Agent': 'WLauncher-Updater/0.1.0' },
+          signal: AbortSignal.timeout(180_000),
+        });
+        if (!res.ok || !res.body) {
+          throw new Error(`GitHub download failed (HTTP ${res.status}).`);
+        }
+
+        const totalBytes = Number(res.headers.get('content-length') || 0);
+        const totalMB = totalBytes > 0 ? Number((totalBytes / (1024 * 1024)).toFixed(1)) : 0;
+        let receivedBytes = 0;
+        const outStream = fs.createWriteStream(destExe);
+        const reader = res.body.getReader();
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            outStream.write(Buffer.from(value));
+            receivedBytes += value.byteLength;
+            const pct = totalBytes > 0 ? Math.min(99, Math.max(1, Math.round((receivedBytes / totalBytes) * 100))) : 50;
+            appUpdateState = {
+              status: 'downloading',
+              progress: pct,
+              downloadedMB: Number((receivedBytes / (1024 * 1024)).toFixed(1)),
+              totalMB,
+              message: totalMB > 0 ? `Downloading ${pct}% (${(receivedBytes / (1024 * 1024)).toFixed(1)} / ${totalMB} MB)` : `Downloading...`,
+            };
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          outStream.on('finish', resolve);
+          outStream.on('error', reject);
+          outStream.end();
+        });
+
+        // Verify downloaded installer is a genuine PE executable (> 5 MB, starts with 'MZ')
+        const stat = fs.statSync(destExe);
+        if (stat.size < 5 * 1024 * 1024) {
+          fs.rmSync(destExe, { force: true });
+          throw new Error('Downloaded installer was incomplete. Please try again.');
+        }
+        const fd = fs.openSync(destExe, 'r');
+        const magic = Buffer.alloc(2);
+        fs.readSync(fd, magic, 0, 2, 0);
+        fs.closeSync(fd);
+        if (magic[0] !== 0x4d || magic[1] !== 0x5a) {
+          fs.rmSync(destExe, { force: true });
+          throw new Error('Downloaded file is not a valid Windows installer.');
+        }
+
+        appUpdateState = {
+          status: 'installing',
+          progress: 100,
+          downloadedMB: Number((stat.size / (1024 * 1024)).toFixed(1)),
+          totalMB: Number((stat.size / (1024 * 1024)).toFixed(1)),
+          message: 'Installing update & restarting WLauncher...',
+        };
+
+        // Write self-deleting helper script: closes WLauncher + node to unlock files, runs silent NSIS in-place upgrade, then relaunches!
+        const safeExe = destExe.replace(/"/g, '');
+        const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+        const installedExe = path.join(localAppData, 'WLauncher', 'wlauncher-desktop.exe').replace(/"/g, '');
+        const script = [
+          '@echo off',
+          'timeout /t 1 /nobreak >nul',
+          'taskkill /F /IM wlauncher-desktop.exe >nul 2>&1',
+          `taskkill /F /PID ${process.pid} >nul 2>&1`,
+          'timeout /t 2 /nobreak >nul',
+          `"${safeExe}" /S`,
+          'timeout /t 1 /nobreak >nul',
+          `if exist "${installedExe}" (`,
+          `  start "" "${installedExe}"`,
+          ') else (',
+          `  start "" "${safeExe}"`,
+          ')',
+          'del /f /q "%~f0" >nul 2>&1',
+        ].join('\r\n');
+        fs.writeFileSync(helperCmd, script, 'utf-8');
+
+        // Give client 600ms to read "Installing update & restarting..." before closing
+        setTimeout(() => {
+          tunnelManager.stop();
+          hlsManager.destroy();
+          torrentManager.destroy();
+          const child = spawn('cmd.exe', ['/C', helperCmd], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          child.unref();
+          setTimeout(() => process.exit(0), 250);
+        }, 600);
+      } catch (err) {
+        appUpdateState = {
+          status: 'error',
+          progress: 0,
+          downloadedMB: 0,
+          totalMB: 0,
+          message: (err as Error)?.message || 'Update failed. Please try again.',
+        };
+      }
+    })();
+
+    return appUpdateState;
   });
 
   app.get('/api/samples', async () => SAMPLE_MEDIA);
@@ -508,6 +682,80 @@ async function main() {
   app.get('/api/torrents/:infoHash/files/:fileIndex/subtitle', async (req, reply) => {
     const { infoHash, fileIndex } = req.params as { infoHash: string; fileIndex: string };
     await torrentManager.serveSubtitleFile(req, reply, infoHash, Number(fileIndex));
+  });
+
+  app.get('/api/torrents/:infoHash/files/:fileIndex/embedded-sub/:streamIndex', async (req, reply) => {
+    const { infoHash, fileIndex, streamIndex } = req.params as {
+      infoHash: string;
+      fileIndex: string;
+      streamIndex: string;
+    };
+    await torrentManager.serveEmbeddedSubtitle(req, reply, infoHash, Number(fileIndex), Number(streamIndex));
+  });
+
+  // --- Shared ABR VOD HLS Streaming API (Multi-tier 1080p High / 1080p Crisp / 720p Smooth + 64MB RAM LRU cache) ---
+
+  app.get('/api/hls/local/:id/master.m3u8', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const query = req.query as { audio?: string };
+    const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
+    const warmQuality = isRemoteTunnelRequest(req) ? '1080' : '1080-high';
+    const desc = mediaManager.getHlsSourceDescriptor(id, audioIdx, warmQuality);
+    if (!desc) {
+      return reply.code(404).send({ error: 'Local media not found' });
+    }
+    const audioQs = audioIdx !== null ? `audio=${audioIdx}` : '';
+    hlsManager.serveMasterPlaylist(reply, `/api/hls/local/${encodeURIComponent(id)}`, audioQs, desc);
+  });
+
+  app.get('/api/hls/torrent/:infoHash/:fileIndex/master.m3u8', async (req, reply) => {
+    const { infoHash, fileIndex } = req.params as { infoHash: string; fileIndex: string };
+    const query = req.query as { audio?: string };
+    const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
+    const warmQuality = isRemoteTunnelRequest(req) ? '1080' : '1080-high';
+    const desc = await torrentManager.getHlsSourceDescriptor(infoHash, Number(fileIndex), audioIdx, warmQuality);
+    if (!desc) {
+      return reply.code(404).send({ error: 'Torrent file not found' });
+    }
+    const audioQs = audioIdx !== null ? `audio=${audioIdx}` : '';
+    hlsManager.serveMasterPlaylist(
+      reply,
+      `/api/hls/torrent/${encodeURIComponent(infoHash)}/${Number(fileIndex)}`,
+      audioQs,
+      desc
+    );
+  });
+
+  app.get('/api/hls/local/:id/index.m3u8', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const query = req.query as { audio?: string; quality?: string };
+    const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
+    const desc = mediaManager.getHlsSourceDescriptor(id, audioIdx, parseHlsQuality(query.quality));
+    if (!desc) {
+      return reply.code(404).send({ error: 'Local media not found' });
+    }
+    hlsManager.servePlaylist(reply, desc);
+  });
+
+  app.get('/api/hls/torrent/:infoHash/:fileIndex/index.m3u8', async (req, reply) => {
+    const { infoHash, fileIndex } = req.params as { infoHash: string; fileIndex: string };
+    const query = req.query as { audio?: string; quality?: string };
+    const audioIdx = query.audio !== undefined && /^\d+$/.test(query.audio) ? Number(query.audio) : null;
+    const desc = await torrentManager.getHlsSourceDescriptor(
+      infoHash,
+      Number(fileIndex),
+      audioIdx,
+      parseHlsQuality(query.quality)
+    );
+    if (!desc) {
+      return reply.code(404).send({ error: 'Torrent file not found' });
+    }
+    hlsManager.servePlaylist(reply, desc);
+  });
+
+  app.get('/api/hls/seg/:sessionId/:segName', async (req, reply) => {
+    const { sessionId, segName } = req.params as { sessionId: string; segName: string };
+    await hlsManager.serveSegment(req, reply, sessionId, segName);
   });
 
   // --- Tunnel / Share Link API ---
@@ -990,6 +1238,7 @@ async function main() {
 
   const shutdown = () => {
     tunnelManager.stop();
+    hlsManager.destroy();
     torrentManager.destroy();
     process.exit(0);
   };

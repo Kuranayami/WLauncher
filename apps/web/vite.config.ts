@@ -28,6 +28,7 @@ export default defineConfig({
           'vendor-react': ['react', 'react-dom'],
           'vendor-socket': ['socket.io-client'],
           'vendor-icons': ['lucide-react'],
+          'vendor-hls': ['hls.js'],
         },
       },
     },

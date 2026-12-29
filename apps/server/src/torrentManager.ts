@@ -14,11 +14,34 @@ import {
   shiftVttTimestamps,
   srtToVtt,
 } from './mediaManager.js';
+import type { HlsQuality } from './hlsManager.js';
 
 const execFileAsync = promisify(execFile);
 
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.ts', '.ogv']);
 const SUB_EXTS = new Set(['.vtt', '.srt', '.ass', '.ssa']);
+const TEXT_SUB_CODECS = new Set(['ass', 'ssa', 'subrip', 'srt', 'webvtt', 'mov_text']);
+
+const BOOST_TRACKERS = [
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://tracker.moeking.me:6969/announce',
+  'udp://explodie.org:6969/announce',
+];
+
+function boostMagnetTrackers(magnet: string): string {
+  if (!magnet.toLowerCase().startsWith('magnet:?')) return magnet;
+  let out = magnet;
+  for (const tr of BOOST_TRACKERS) {
+    const encoded = encodeURIComponent(tr);
+    if (!out.includes(encoded) && !out.includes(tr)) {
+      out += `&tr=${encoded}`;
+    }
+  }
+  return out;
+}
 
 const MIME_MAP: Record<string, string> = {
   '.mp4': 'video/mp4',
@@ -47,8 +70,15 @@ export class TorrentManager {
   private readonly port: number;
   private metaCache = new Map<
     string,
-    { durationSec?: number; bitrateBps?: number; needsVideoTranscode?: boolean; audioTracks?: AudioTrack[] }
+    {
+      durationSec?: number;
+      bitrateBps?: number;
+      needsVideoTranscode?: boolean;
+      audioTracks?: AudioTrack[];
+      subtitles?: SubtitleTrack[];
+    }
   >();
+  private embeddedSubCache = new Map<string, string>();
   private activeFfmpegByHash = new Map<string, Set<ReturnType<typeof spawn>>>();
 
   constructor(downloadDir: string, ffmpegPath: string | null, ffprobePath: string | null = null, port = 4000) {
@@ -57,20 +87,36 @@ export class TorrentManager {
     this.ffprobePath = ffprobePath;
     this.port = port;
     fs.mkdirSync(downloadDir, { recursive: true });
-    this.client = new WebTorrent({ utp: false });
+    this.client = new WebTorrent({ utp: false, maxConns: 80 });
     this.client.on('error', (err) => {
       console.error('[TorrentManager] client error:', err);
     });
+  }
+
+  private pauseCompletedTorrentSeeding(torrent: WebTorrentTorrent): void {
+    // Once a torrent is 100% downloaded on disk, pause swarm seeding so 100% of host upload bandwidth
+    // and CPU go strictly to streaming to friends in WLauncher instead of random BitTorrent peers!
+    try {
+      const t = torrent as WebTorrentTorrent & { pause?: () => void };
+      if (torrent.progress >= 0.999 && !torrent.paused && typeof t.pause === 'function') {
+        t.pause();
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private prioritizeWindow(
     torrent: WebTorrentTorrent,
     file: TorrentFile,
     byteOffset: number,
-    windowBytes = 32 * 1024 * 1024
+    windowBytes = 48 * 1024 * 1024
   ): void {
     // Already 100% downloaded on disk — never push duplicate WebTorrent selection ranges or burn Node CPU!
-    if (file.progress >= 0.999) return;
+    if (file.progress >= 0.999) {
+      this.pauseCompletedTorrentSeeding(torrent);
+      return;
+    }
     const pieceLen = torrent.pieceLength;
     const fileOffset = file.offset ?? 0;
     if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
@@ -86,15 +132,26 @@ export class TorrentManager {
   }
 
   private prioritizeFileForStreaming(torrent: WebTorrentTorrent, file: TorrentFile): void {
-    // Already 100% downloaded on disk — skip file.select()/critical() so WebTorrent stays completely idle!
-    if (file.progress >= 0.999) return;
+    // Already 100% downloaded on disk — pause seeding and keep WebTorrent completely idle!
+    if (file.progress >= 0.999) {
+      this.pauseCompletedTorrentSeeding(torrent);
+      return;
+    }
+    if (torrent.paused) {
+      try {
+        const t = torrent as WebTorrentTorrent & { resume?: () => void };
+        if (typeof t.resume === 'function') t.resume();
+      } catch {
+        // ignore
+      }
+    }
     file.select();
     const pieceLen = torrent.pieceLength;
     const offset = file.offset ?? 0;
     if (!pieceLen || pieceLen <= 0 || typeof torrent.critical !== 'function') return;
     try {
       const firstPiece = Math.floor(offset / pieceLen);
-      const headerPieces = Math.min(Math.ceil((32 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
+      const headerPieces = Math.min(Math.ceil((48 * 1024 * 1024) / pieceLen), Math.floor(file.length / pieceLen));
       torrent.critical(firstPiece, firstPiece + Math.max(0, headerPieces));
 
       // Also prioritize last ~2 MB (MKV Cues seek table / MP4 moov atom) so seeking works immediately!
@@ -112,7 +169,13 @@ export class TorrentManager {
     infoHash: string,
     fileIndex: number,
     timeoutMs = 5000
-  ): Promise<{ durationSec?: number; audioTracks?: AudioTrack[] }> {
+  ): Promise<{
+    durationSec?: number;
+    bitrateBps?: number;
+    needsVideoTranscode?: boolean;
+    audioTracks?: AudioTrack[];
+    subtitles?: SubtitleTrack[];
+  }> {
     const cacheKey = `${infoHash.toLowerCase()}:${fileIndex}`;
     const cached = this.metaCache.get(cacheKey);
     if (cached && cached.durationSec) return cached;
@@ -125,8 +188,20 @@ export class TorrentManager {
     if (!file) return {};
     this.prioritizeFileForStreaming(torrent, file);
 
-    const safeHash = encodeURIComponent(torrent.infoHash);
-    const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${safeHash}/files/${fileIndex}/stream?raw=1`;
+    // Prefer direct SSD path when 100% downloaded for instant (<80ms) ffprobe!
+    const diskCandidate = path.join(this.downloadDir, file.path);
+    let probeTarget = `http://127.0.0.1:${this.port}/api/torrents/${encodeURIComponent(torrent.infoHash)}/files/${fileIndex}/stream?raw=1`;
+    try {
+      if (file.progress >= 0.999 && fs.existsSync(diskCandidate)) {
+        const st = fs.statSync(diskCandidate);
+        if (st.isFile() && st.size === file.length && st.size > 0) {
+          probeTarget = diskCandidate;
+        }
+      }
+    } catch {
+      // fallback to rawUrl
+    }
+
     try {
       const { stdout } = await execFileAsync(
         this.ffprobePath,
@@ -141,7 +216,7 @@ export class TorrentManager {
           'format=duration,bit_rate:stream=index,codec_type,codec_name,pix_fmt:stream_tags=language,title:stream_disposition=default',
           '-of',
           'json',
-          rawUrl,
+          probeTarget,
         ],
         { encoding: 'utf-8', windowsHide: true, timeout: timeoutMs }
       );
@@ -163,28 +238,46 @@ export class TorrentManager {
       const bitrateBps = Number.isFinite(rawBr) && rawBr > 0 ? Math.round(rawBr) : undefined;
       let needsVideoTranscode = false;
       const audioTracks: AudioTrack[] = [];
+      const subtitles: SubtitleTrack[] = [];
       let audioPos = 0;
       for (const stream of parsed.streams ?? []) {
         if (stream.codec_type === 'video' && !needsVideoTranscode) {
           needsVideoTranscode = isBrowserIncompatibleVideo(stream.codec_name, stream.pix_fmt);
           continue;
         }
-        if (stream.codec_type !== 'audio') continue;
-        audioTracks.push(
-          classifyAudioStream(
-            audioPos,
-            stream.tags?.language,
-            stream.tags?.title,
-            stream.disposition?.default === 1
-          )
-        );
-        audioPos += 1;
+        if (stream.codec_type === 'audio') {
+          audioTracks.push(
+            classifyAudioStream(
+              audioPos,
+              stream.tags?.language,
+              stream.tags?.title,
+              stream.disposition?.default === 1
+            )
+          );
+          audioPos += 1;
+        } else if (stream.codec_type === 'subtitle' && this.ffmpegPath) {
+          const codec = (stream.codec_name || '').toLowerCase();
+          if (!TEXT_SUB_CODECS.has(codec)) continue;
+          const lang = stream.tags?.language?.toUpperCase();
+          const title = stream.tags?.title;
+          const label = [title || 'Embedded Sub', lang ? `(${lang})` : '', codec === 'ass' ? '[ASS]' : '']
+            .filter(Boolean)
+            .join(' ');
+          subtitles.push({
+            id: `tor-emb-${torrent.infoHash.slice(0, 8)}-${fileIndex}-${stream.index}`,
+            label,
+            language: stream.tags?.language,
+            format: codec === 'ass' || codec === 'ssa' ? 'ass' : codec === 'webvtt' ? 'vtt' : 'srt',
+            url: `/api/torrents/${torrent.infoHash}/files/${fileIndex}/embedded-sub/${stream.index}`,
+          });
+        }
       }
       const meta = {
         durationSec,
         bitrateBps,
         needsVideoTranscode,
         audioTracks: audioTracks.length > 0 ? audioTracks : undefined,
+        subtitles: subtitles.length > 0 ? subtitles : undefined,
       };
       if (meta.durationSec || meta.needsVideoTranscode) {
         this.metaCache.set(cacheKey, meta);
@@ -265,10 +358,14 @@ export class TorrentManager {
       }
 
       if (typeof source === 'string') {
+        source = boostMagnetTrackers(source);
         const btihMatch = source.match(/btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
         if (btihMatch) {
           const existing = await this.client.get(btihMatch[1].toLowerCase());
-          if (existing) return this.mapTorrent(existing);
+          if (existing) {
+            this.pauseCompletedTorrentSeeding(existing);
+            return this.mapTorrent(existing);
+          }
         }
       }
     }
@@ -286,6 +383,9 @@ export class TorrentManager {
       }, 10000);
 
       const torrent = this.client.add(source, { path: this.downloadDir });
+      (torrent as unknown as { once?: (ev: string, fn: () => void) => void }).once?.('done', () => {
+        this.pauseCompletedTorrentSeeding(torrent);
+      });
 
       const onError = (err: string | Error) => {
         if (!settled) {
@@ -344,6 +444,20 @@ export class TorrentManager {
     const file = torrent.files[fileIndex];
     if (!file) throw new Error('File index not found in torrent.');
 
+    // In batch/season packs, deselect non-playing video episodes while streaming this episode
+    // so 100% of peer download speed focuses on the next 48 MB of the active episode!
+    if (file.progress < 0.999) {
+      torrent.files.forEach((f, idx) => {
+        if (idx !== fileIndex && isVideoName(f.name) && f.progress < 0.999) {
+          try {
+            f.deselect();
+          } catch {
+            // ignore
+          }
+        }
+      });
+    }
+
     // Prioritize header + MKV Cues seek table for immediate streaming & fast-forward
     this.prioritizeFileForStreaming(torrent, file);
 
@@ -372,8 +486,11 @@ export class TorrentManager {
         ? `/api/torrents/${infoHash}/files/${fileIndex}/stream?mode=remux`
         : `/api/torrents/${infoHash}/files/${fileIndex}/stream`;
 
-    // Quick ffprobe over localhost HTTP Range to grab exact duration + real Sub/Dub track labels
+    // Quick ffprobe to grab exact duration, embedded MKV subtitles, and real Sub/Dub track labels
     const probed = await this.probeFileMeta(infoHash, fileIndex, 4000);
+    if (probed.subtitles?.length) {
+      subtitles.push(...probed.subtitles);
+    }
 
     const isLikelyDualAudio = /dual[\s._-]*audio|multi[\s._-]*audio|eng[\s+&._-]*jpn|jpn[\s+&._-]*eng|sub[\s+&._-]*dub/i.test(
       `${torrent.name} ${file.name}`
@@ -400,6 +517,70 @@ export class TorrentManager {
       audioTracks,
       addedBy,
       addedAt: Date.now(),
+    };
+  }
+
+  async getHlsSourceDescriptor(
+    infoHash: string,
+    fileIndex: number,
+    audioIdx: number | null,
+    quality: HlsQuality
+  ): Promise<{
+    sourceKey: string;
+    input: string;
+    isHttpInput: boolean;
+    durationSec: number;
+    audioMap: string;
+    quality: HlsQuality;
+    onPrioritizeTime?: (sec: number) => void;
+  } | null> {
+    const torrent = await this.client.get(infoHash);
+    if (!torrent) return null;
+    if (!Number.isInteger(fileIndex) || fileIndex < 0 || fileIndex >= torrent.files.length) return null;
+    const file = torrent.files[fileIndex];
+    if (!file) return null;
+
+    this.prioritizeFileForStreaming(torrent, file);
+
+    const cacheKey = `${torrent.infoHash.toLowerCase()}:${fileIndex}`;
+    let meta = this.metaCache.get(cacheKey);
+    if (!meta?.durationSec) {
+      meta = await this.probeFileMeta(torrent.infoHash, fileIndex, 6000);
+    }
+
+    const diskCandidate = path.join(this.downloadDir, file.path);
+    let useDiskPath = false;
+    try {
+      if (file.progress >= 0.999 && fs.existsSync(diskCandidate)) {
+        const st = fs.statSync(diskCandidate);
+        if (st.isFile() && st.size === file.length && st.size > 0) {
+          useDiskPath = true;
+        }
+      }
+    } catch {
+      useDiskPath = false;
+    }
+
+    const safeHash = encodeURIComponent(torrent.infoHash);
+    const rawUrl = `http://127.0.0.1:${this.port}/api/torrents/${safeHash}/files/${fileIndex}/stream?raw=1`;
+    const targetAudio = audioIdx !== null && Number.isInteger(audioIdx) && audioIdx >= 0 && audioIdx <= 16 ? audioIdx : 0;
+    const durationSec = meta?.durationSec || 7200;
+
+    return {
+      sourceKey: `torrent:${torrent.infoHash.toLowerCase()}:${fileIndex}`,
+      input: useDiskPath ? diskCandidate : rawUrl,
+      isHttpInput: !useDiskPath,
+      durationSec,
+      audioMap: `0:a:${targetAudio}?`,
+      quality,
+      onPrioritizeTime: useDiskPath
+        ? undefined
+        : (sec: number) => {
+            if (durationSec > 0 && file.progress < 0.999) {
+              const estByte = Math.floor((Math.max(0, sec) / durationSec) * file.length);
+              this.prioritizeWindow(torrent, file, estByte, 48 * 1024 * 1024);
+            }
+          },
     };
   }
 
@@ -757,6 +938,66 @@ export class TorrentManager {
         if (!reply.raw.writableEnded) reply.raw.end();
       });
       req.raw.on('close', () => stream.destroy());
+    }
+  }
+
+  async serveEmbeddedSubtitle(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    infoHash: string,
+    fileIndex: number,
+    streamIndex: number
+  ): Promise<void> {
+    if (!Number.isInteger(streamIndex) || streamIndex < 0 || streamIndex > 64 || !this.ffmpegPath) {
+      reply.code(400).send({ error: 'Invalid embedded subtitle request' });
+      return;
+    }
+    const torrent = await this.client.get(infoHash);
+    if (!torrent) {
+      reply.code(404).send({ error: 'Torrent not found' });
+      return;
+    }
+    const file = torrent.files[fileIndex];
+    if (!file) {
+      reply.code(404).send({ error: 'File not found' });
+      return;
+    }
+
+    const query = req.query as { offset?: string };
+    const parsedOffset = Number(query.offset ?? 0);
+    const offsetSec = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.min(86400, parsedOffset) : 0;
+    const cacheKey = `${torrent.infoHash.toLowerCase()}:${fileIndex}:${streamIndex}`;
+    const cached = this.embeddedSubCache.get(cacheKey);
+    if (cached) {
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(shiftVttTimestamps(cached, offsetSec));
+      return;
+    }
+
+    const diskCandidate = path.join(this.downloadDir, file.path);
+    const hasDisk = file.progress >= 0.999 && fs.existsSync(diskCandidate);
+    if (!hasDisk) {
+      reply.code(404).send({ error: 'Embedded torrent subtitles unlock once file finishes downloading' });
+      return;
+    }
+
+    try {
+      const { stdout } = await execFileAsync(
+        this.ffmpegPath,
+        ['-v', 'error', '-i', diskCandidate, '-map', `0:${streamIndex}`, '-f', 'webvtt', 'pipe:1'],
+        { encoding: 'utf-8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 15000 }
+      );
+      if (!stdout) {
+        reply.code(500).send({ error: 'Failed to extract embedded subtitle track' });
+        return;
+      }
+      if (this.embeddedSubCache.size >= 40) {
+        const oldestKey = this.embeddedSubCache.keys().next().value;
+        if (oldestKey) this.embeddedSubCache.delete(oldestKey);
+      }
+      this.embeddedSubCache.set(cacheKey, stdout);
+      reply.header('Content-Type', 'text/vtt; charset=utf-8').send(shiftVttTimestamps(stdout, offsetSec));
+    } catch {
+      reply.code(500).send({ error: 'Failed to extract embedded subtitle track' });
     }
   }
 

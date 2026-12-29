@@ -287,11 +287,19 @@ async fn download_and_install_update(app: tauri::AppHandle, url: String) -> Resu
         .await
         .map_err(|e| format!("Update task error: {}", e))??;
 
-        let dest_str = dest.to_string_lossy().to_string();
-        let launch_cmd = format!(
-            "timeout /T 2 /NOBREAK >NUL & start \"\" \"{}\"",
-            dest_str.replace('"', "")
-        );
+        let dest_str = dest.to_string_lossy().to_string().replace('"', "");
+        let installed_exe = std::env::var("LOCALAPPDATA")
+            .map(|d| format!(r"{}\WLauncher\wlauncher-desktop.exe", d))
+            .unwrap_or_default()
+            .replace('"', "");
+        let launch_cmd = if !installed_exe.is_empty() {
+            format!(
+                "timeout /T 2 /NOBREAK >NUL & \"{}\" /S & timeout /T 1 /NOBREAK >NUL & start \"\" \"{}\"",
+                dest_str, installed_exe
+            )
+        } else {
+            format!("timeout /T 2 /NOBREAK >NUL & start \"\" \"{}\"", dest_str)
+        };
         Command::new("cmd")
             .args(["/C", &launch_cmd])
             .stdin(Stdio::null())

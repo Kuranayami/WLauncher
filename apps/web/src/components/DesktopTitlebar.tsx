@@ -49,7 +49,8 @@ interface DesktopTitlebarProps {
 
 export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: DesktopTitlebarProps) {
   const [maximized, setMaximized] = useState(false);
-  const { status, updateInfo, error, buildMeta, checkForUpdates, installUpdate } = useAppUpdater();
+  const { status, progress, statusMessage, updateInfo, error, buildMeta, checkForUpdates, installUpdate } =
+    useAppUpdater();
   const [justCheckedUpToDate, setJustCheckedUpToDate] = useState(false);
 
   if (!isTauriDesktop()) return null;
@@ -139,32 +140,46 @@ export const DesktopTitlebar = memo(function DesktopTitlebar({ onOpenTheme }: De
 
       {/* Right Action Pill + Native-Style Window Controls (no duplicate room name or invite button) */}
       <div className="flex items-center gap-1.5 shrink-0">
-        {status === 'available' || status === 'downloading' ? (
-          <button
-            type="button"
-            disabled={status === 'downloading'}
-            onClick={() => void installUpdate()}
-            title={
-              error
-                ? error
-                : updateInfo
-                  ? `Update to ${updateInfo.tagName} (${updateInfo.commit}, ${updateInfo.sizeMB} MB) — installs in-place without uninstalling`
-                  : 'Install latest WLauncher update'
-            }
-            className="h-7 px-2.5 rounded-lg wl-btn-accent text-[11px] font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer disabled:opacity-75"
-          >
-            {status === 'downloading' ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>Updating...</span>
-              </>
-            ) : (
-              <>
-                <Download className="w-3.5 h-3.5" />
-                <span>Update Available</span>
-              </>
+        {status === 'available' || status === 'downloading' || status === 'installing' ? (
+          <div className="flex items-center gap-1.5">
+            {error && (
+              <span className="hidden md:inline text-[10px] font-medium text-rose-300 bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 rounded-md max-w-44 truncate">
+                {error}
+              </span>
             )}
-          </button>
+            <button
+              type="button"
+              disabled={status === 'downloading' || status === 'installing'}
+              onClick={() => void installUpdate()}
+              title={
+                error
+                  ? error
+                  : statusMessage
+                    ? statusMessage
+                    : updateInfo
+                      ? `Update to ${updateInfo.tagName} (${updateInfo.commit}, ${updateInfo.sizeMB} MB) — installs silently in-place and restarts WLauncher`
+                      : 'Install latest WLauncher update'
+              }
+              className="h-7 px-2.5 rounded-lg wl-btn-accent text-[11px] font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer disabled:opacity-80"
+            >
+              {status === 'installing' ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Installing...</span>
+                </>
+              ) : status === 'downloading' ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{progress > 0 ? `Updating ${progress}%` : 'Downloading...'}</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Update Available</span>
+                </>
+              )}
+            </button>
+          </div>
         ) : (
           <button
             type="button"

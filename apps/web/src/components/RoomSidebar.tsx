@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Crown,
@@ -41,7 +41,7 @@ interface RoomSidebarProps {
   onLeave: () => void;
 }
 
-export function RoomSidebar({
+export const RoomSidebar = memo(function RoomSidebar({
   rooms,
   currentRoom,
   selfId,
@@ -476,4 +476,4 @@ export function RoomSidebar({
       </div>
     </aside>
   );
-}
+});

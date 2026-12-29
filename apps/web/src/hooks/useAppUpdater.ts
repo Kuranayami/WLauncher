@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 declare const __APP_VERSION__: string;
 declare const __APP_COMMIT__: string;
@@ -23,6 +23,7 @@ export type UpdateStatus =
   | 'available'
   | 'up-to-date'
   | 'downloading'
+  | 'installing'
   | 'error';
 
 interface TauriCore {
@@ -53,6 +54,39 @@ export function getAppBuildMeta() {
     commit: typeof __APP_COMMIT__ !== 'undefined' ? __APP_COMMIT__ : 'dev',
     buildTime: typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '',
   };
+}
+
+function getLocalDesktopApiOrigin(): string {
+  try {
+    const u = new URL(window.location.href);
+    if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+      return u.origin;
+    }
+  } catch {
+    // ignore
+  }
+  return 'http://127.0.0.1:4000';
+}
+
+async function openExternalUrlSafely(url: string): Promise<void> {
+  const w = window as unknown as { __TAURI__?: TauriCore };
+  // 1. In Tauri desktop, window.open('_blank') is silently blocked by WebView2 -> use permitted shell plugin!
+  if (w.__TAURI__?.core?.invoke) {
+    try {
+      await w.__TAURI__.core.invoke('plugin:shell|open', { path: url });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  // 2. Android / standard browser direct download trigger (never silently blocked by popup blocker)
+  const a = document.createElement('a');
+  a.href = url;
+  a.rel = 'noopener noreferrer';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  window.setTimeout(() => a.remove(), 500);
 }
 
 // Shared module-level cache so DesktopTitlebar & JoinScreen share one check
@@ -129,7 +163,6 @@ async function fetchLatestUpdate(): Promise<{
 
     let hasUpdate = false;
     if (latestCommit && meta.commit && meta.commit !== 'dev') {
-      // Only advertise update once GitHub Actions has finished uploading the asset for that commit
       const assetReadyForCommit = !commitTimeMs || assetTimeMs >= commitTimeMs - 120_000;
       hasUpdate = latestCommit !== meta.commit && assetReadyForCommit;
     } else if (latestVersion !== meta.version) {
@@ -162,7 +195,19 @@ export function useAppUpdater() {
   const isNative = isTauriApp() || isCapacitorAndroid();
   const [status, setStatus] = useState<UpdateStatus>(() => cachedResult?.status ?? 'idle');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(() => cachedResult?.info ?? null);
+  const [progress, setProgress] = useState<number>(0);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopPolling(), [stopPolling]);
 
   const checkForUpdates = useCallback(
     async (force = false) => {
@@ -202,42 +247,104 @@ export function useAppUpdater() {
 
   const installUpdate = useCallback(async () => {
     if (!updateInfo) return;
+    stopPolling();
     setError(null);
+    setProgress(1);
+    setStatusMessage('Starting download...');
 
     if (isTauriApp()) {
       setStatus('downloading');
-      const w = window as unknown as { __TAURI__?: TauriCore };
+      const localOrigin = getLocalDesktopApiOrigin();
+
+      // TIER 1: Localhost WLauncher server updater (works on ALL desktop binaries, shows real live % progress,
+      // runs silent NSIS in-place upgrade & auto-relaunches WLauncher!)
       try {
-        if (w.__TAURI__?.core?.invoke) {
+        const res = await fetch(`${localOrigin}/api/app/install-update`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: updateInfo.downloadUrl }),
+        });
+
+        if (res.ok) {
+          let consecutiveNetErrs = 0;
+          pollTimerRef.current = window.setInterval(async () => {
+            try {
+              const pr = await fetch(`${localOrigin}/api/app/update-progress`, { cache: 'no-store' });
+              if (!pr.ok) return;
+              consecutiveNetErrs = 0;
+              const data = (await pr.json()) as {
+                status: 'idle' | 'downloading' | 'installing' | 'error';
+                progress: number;
+                message?: string;
+              };
+              setProgress(data.progress || 0);
+              if (data.message) setStatusMessage(data.message);
+              if (data.status === 'installing') {
+                setStatus('installing');
+              } else if (data.status === 'error') {
+                stopPolling();
+                setError(data.message || 'Update download failed.');
+                setStatusMessage(null);
+                setStatus('available');
+              }
+            } catch {
+              consecutiveNetErrs += 1;
+              // Once Node exits right as the silent installer runs, show "Restarting..." cleanly
+              if (consecutiveNetErrs >= 2) {
+                setStatus('installing');
+                setProgress(100);
+                setStatusMessage('Installing update & restarting WLauncher...');
+              }
+            }
+          }, 250);
+          return;
+        }
+      } catch {
+        // Fall through to Tier 2 (Tauri Rust IPC)
+      }
+
+      // TIER 2: Native Tauri Rust IPC updater
+      const w = window as unknown as { __TAURI__?: TauriCore };
+      if (w.__TAURI__?.core?.invoke) {
+        try {
+          setStatusMessage('Downloading installer...');
           await w.__TAURI__.core.invoke('download_and_install_update', {
             url: updateInfo.downloadUrl,
           });
-          // App will exit and launch the in-place installer automatically
+          setStatus('installing');
+          setProgress(100);
+          setStatusMessage('Installing update & restarting...');
           return;
+        } catch {
+          // Fall through to Tier 3 (system browser download via permitted shell:open)
         }
-      } catch (err) {
-        const msg = typeof err === 'string' ? err : (err as Error)?.message || '';
-        // If running an older .exe binary without the Rust command, open direct installer download
-        if (msg.toLowerCase().includes('not found') || msg.toLowerCase().includes('unknown')) {
-          window.open(updateInfo.downloadUrl, '_blank', 'noopener,noreferrer');
-          setStatus('available');
-          return;
-        }
-        setError(msg || 'Could not download update.');
-        setStatus('available');
-        return;
       }
+
+      // TIER 3: Permitted Tauri shell:open -> downloads installer directly in Windows default browser
+      setStatusMessage('Opening installer download...');
+      await openExternalUrlSafely(updateInfo.downloadUrl);
+      setStatus('available');
+      setStatusMessage(null);
+      return;
     }
 
-    // Android APK (or fallback): open direct asset URL to download & install in-place
-    window.open(updateInfo.downloadUrl, '_blank', 'noopener,noreferrer');
-  }, [updateInfo]);
+    // Android APK: download directly in system download manager to install in-place
+    setStatus('downloading');
+    setStatusMessage('Downloading latest APK...');
+    await openExternalUrlSafely(updateInfo.downloadUrl);
+    window.setTimeout(() => {
+      setStatus('available');
+      setStatusMessage(null);
+    }, 2500);
+  }, [updateInfo, stopPolling]);
 
   return {
     isNative,
     isDesktop: isTauriApp(),
     isAndroid: isCapacitorAndroid(),
     status,
+    progress,
+    statusMessage,
     updateInfo,
     error,
     buildMeta: getAppBuildMeta(),

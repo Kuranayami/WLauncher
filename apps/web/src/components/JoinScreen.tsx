@@ -59,6 +59,8 @@ export function JoinScreen({
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const {
     status: updateStatus,
+    progress: updateProgress,
+    statusMessage: updateStatusMsg,
     updateInfo,
     error: updateError,
     isDesktop: isDesktopApp,
@@ -292,38 +294,46 @@ export function JoinScreen({
               )}
             </div>
 
-            {(updateStatus === 'available' || updateStatus === 'downloading') && updateInfo && (
-              <div className="flex items-center justify-between gap-2.5 text-xs mb-5 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/15">
-                <div className="min-w-0">
-                  <p className="text-white font-semibold truncate flex items-center gap-1.5">
-                    <Download className="w-3.5 h-3.5 wl-accent-text shrink-0" />
-                    Update available ({updateInfo.sizeMB} MB)
-                  </p>
-                  <p className="text-[11px] text-slate-400 truncate">
-                    {updateError
-                      ? updateError
-                      : isDesktopApp
-                        ? 'Installs in-place — no uninstall needed'
-                        : 'Downloads latest Android APK in-place'}
-                  </p>
+            {(updateStatus === 'available' || updateStatus === 'downloading' || updateStatus === 'installing') &&
+              updateInfo && (
+                <div className="flex items-center justify-between gap-2.5 text-xs mb-5 px-3 py-2.5 rounded-xl bg-white/[0.04] border border-white/15">
+                  <div className="min-w-0">
+                    <p className="text-white font-semibold truncate flex items-center gap-1.5">
+                      <Download className="w-3.5 h-3.5 wl-accent-text shrink-0" />
+                      Update available ({updateInfo.sizeMB} MB)
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate">
+                      {updateError
+                        ? updateError
+                        : updateStatusMsg
+                          ? updateStatusMsg
+                          : isDesktopApp
+                            ? 'Installs silently in-place & restarts — no uninstall needed'
+                            : 'Downloads latest Android APK in-place'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={updateStatus === 'downloading' || updateStatus === 'installing'}
+                    onClick={() => void installUpdate()}
+                    className="px-3 py-1.5 rounded-lg wl-btn-accent text-[11px] font-bold shrink-0 flex items-center gap-1.5 cursor-pointer disabled:opacity-80"
+                  >
+                    {updateStatus === 'installing' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Installing...
+                      </>
+                    ) : updateStatus === 'downloading' ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        {updateProgress > 0 ? `${updateProgress}%` : 'Updating...'}
+                      </>
+                    ) : (
+                      'Update Now'
+                    )}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={updateStatus === 'downloading'}
-                  onClick={() => void installUpdate()}
-                  className="px-3 py-1.5 rounded-lg wl-btn-accent text-[11px] font-bold shrink-0 flex items-center gap-1.5 cursor-pointer disabled:opacity-75"
-                >
-                  {updateStatus === 'downloading' ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Updating...
-                    </>
-                  ) : (
-                    'Update Now'
-                  )}
-                </button>
-              </div>
-            )}
+              )}
 
             <div className="space-y-4">
               <div>

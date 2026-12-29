@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -32,7 +32,7 @@ interface PeerTileProps {
   audioUnlockSeq?: number;
 }
 
-function PeerTile({
+const PeerTile = memo(function PeerTile({
   member,
   stream,
   isSelf,
@@ -209,7 +209,7 @@ function PeerTile({
       )}
     </div>
   );
-}
+});
 
 interface VideoCallPanelProps {
   mode: 'strip' | 'grid';
@@ -236,7 +236,7 @@ interface VideoCallPanelProps {
   onToggleVoiceDucking: () => void;
 }
 
-export function VideoCallPanel({
+export const VideoCallPanel = memo(function VideoCallPanel({
   mode,
   selfId,
   members,
@@ -476,4 +476,4 @@ export function VideoCallPanel({
       )}
     </div>
   );
-}
+});

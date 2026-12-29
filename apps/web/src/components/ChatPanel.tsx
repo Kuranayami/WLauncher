@@ -1,7 +1,35 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Clock, EyeOff, MessageSquare, Send } from 'lucide-react';
 import { formatTimeSec, type ChatMessage } from '@wlauncher/shared';
+import { getCurrentVideoTime, subscribeVideoTime } from '../lib/videoClock';
 import { UserAvatar } from './UserAvatar';
+
+// Tiny isolated subscriber so the timestamp pill updates 1x/sec with ZERO re-renders of ChatPanel or App!
+const VideoTimestampToggle = memo(function VideoTimestampToggle({
+  active,
+  onToggle,
+}: {
+  active: boolean;
+  onToggle: () => void;
+}) {
+  const [sec, setSec] = useState<number>(() => getCurrentVideoTime());
+  useEffect(() => subscribeVideoTime(setSec), []);
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      className={`text-[10px] px-2 py-1 rounded-md flex items-center gap-1 transition cursor-pointer ${
+        active
+          ? 'wl-pill-active'
+          : 'text-slate-500 hover:text-slate-300'
+      }`}
+      title="Attach current video timestamp to messages"
+    >
+      <Clock className="w-3 h-3" />
+      {formatTimeSec(sec)}
+    </button>
+  );
+});
 
 const CHAT_EMOJIS = ['🔥', '😂', '😭', '😱', '❤️', '👏'];
 
@@ -40,17 +68,15 @@ function SpoilerAwareText({ text }: { text: string }) {
 interface ChatPanelProps {
   roomName: string;
   messages: ChatMessage[];
-  currentVideoTimeSec: number;
   hasMedia: boolean;
   onSendMessage: (text: string, videoTimeSec?: number) => void;
   onSendReaction: (emoji: string) => void;
   onSeekToTimestamp: (sec: number) => void;
 }
 
-export function ChatPanel({
+export const ChatPanel = memo(function ChatPanel({
   roomName,
   messages,
-  currentVideoTimeSec,
   hasMedia,
   onSendMessage,
   onSendReaction,
@@ -68,7 +94,7 @@ export function ChatPanel({
     e.preventDefault();
     const clean = text.trim();
     if (!clean) return;
-    onSendMessage(clean, hasMedia && includeTimestamp ? Math.floor(currentVideoTimeSec) : undefined);
+    onSendMessage(clean, hasMedia && includeTimestamp ? getCurrentVideoTime() : undefined);
     setText('');
   };
 
@@ -120,7 +146,7 @@ export function ChatPanel({
                     <button
                       type="button"
                       onClick={() => onSeekToTimestamp(msg.videoTimeSec!)}
-                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-violet-500/15 hover:bg-violet-500/30 text-violet-300 transition cursor-pointer"
+                      className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-zinc-200 transition cursor-pointer"
                       title="Jump video to this timestamp"
                     >
                       @{formatTimeSec(msg.videoTimeSec)}
@@ -154,19 +180,10 @@ export function ChatPanel({
             ))}
           </div>
           {hasMedia && (
-            <button
-              type="button"
-              onClick={() => setIncludeTimestamp((v) => !v)}
-              className={`text-[10px] px-2 py-1 rounded-md flex items-center gap-1 transition cursor-pointer ${
-                includeTimestamp
-                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
-                  : 'text-slate-500 hover:text-slate-300'
-              }`}
-              title="Attach current video timestamp to messages"
-            >
-              <Clock className="w-3 h-3" />
-              {formatTimeSec(currentVideoTimeSec)}
-            </button>
+            <VideoTimestampToggle
+              active={includeTimestamp}
+              onToggle={() => setIncludeTimestamp((v) => !v)}
+            />
           )}
         </div>
 
@@ -191,4 +208,4 @@ export function ChatPanel({
       </div>
     </aside>
   );
-}
+});

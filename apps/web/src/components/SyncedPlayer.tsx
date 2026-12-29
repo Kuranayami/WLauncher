@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type HlsType from 'hls.js';
 import {
+  Activity,
   Captions,
   CheckCircle2,
   ChevronLeft,
@@ -7,12 +9,16 @@ import {
   FastForward,
   Film,
   HardDriveDownload,
+  Keyboard,
   Languages,
   ListVideo,
   Loader2,
   Maximize,
   Minimize,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
+  PictureInPicture2,
   Play,
   Plus,
   Rewind,
@@ -43,6 +49,34 @@ import {
 } from '@wlauncher/shared';
 import type { FloatingReaction } from '../hooks/useRoom';
 import { getApiBaseUrl, resolveMediaUrl } from '../lib/socket';
+import { publishVideoTime } from '../lib/videoClock';
+
+// Lazy-load hls.js on demand so initial page load drops by ~600 KB (-187 KB gzip)!
+let cachedHlsCtor: typeof HlsType | null = null;
+async function loadHlsCtor(): Promise<typeof HlsType> {
+  if (cachedHlsCtor) return cachedHlsCtor;
+  const mod = await import('hls.js');
+  cachedHlsCtor = mod.default;
+  return cachedHlsCtor;
+}
+
+interface EngineStatsSnapshot {
+  uptimeSec: number;
+  memoryMB: number;
+  heapMB: number;
+  hls: {
+    activeSessions: number;
+    activeWorkers: number;
+    ramCacheMB: number;
+    ramCacheLimitMB: number;
+    cachedSegments: number;
+    ramHits: number;
+    diskHits: number;
+    cacheHitRatePct: number;
+  };
+  torrents: { count: number; activeDownloadKBps: number };
+  totalMembers: number;
+}
 
 const QUICK_REACTIONS = ['🔥', '😂', '😭', '😱', '❤️', '👏', '💀'];
 const MAX_RAM_PRELOAD_BYTES = 600 * 1024 * 1024; // 600 MB safe browser RAM preload cap
@@ -68,7 +102,8 @@ interface SyncedPlayerProps {
   onNextInQueue: () => void;
   onAddSubtitle: (sub: SubtitleTrack) => void;
   onSendReaction: (emoji: string) => void;
-  onTimeUpdateExternal?: (sec: number) => void;
+  cinemaFocus?: boolean;
+  onToggleCinemaFocus?: () => void;
   seekTriggerSec?: { seq: number; sec: number } | null;
 }
 
@@ -93,11 +128,14 @@ export function SyncedPlayer({
   onNextInQueue,
   onAddSubtitle,
   onSendReaction,
-  onTimeUpdateExternal,
+  cinemaFocus = false,
+  onToggleCinemaFocus,
   seekTriggerSec,
 }: SyncedPlayerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<HlsType | null>(null);
+  const hlsResumeSecRef = useRef<number>(0);
   const subInputRef = useRef<HTMLInputElement | null>(null);
   const isApplyingSyncRef = useRef(false);
   const blobUrlRef = useRef<string | null>(null);
@@ -123,14 +161,26 @@ export function SyncedPlayer({
   const [streamStartOffset, setStreamStartOffset] = useState(0);
   const [scrubSec, setScrubSec] = useState<number | null>(null);
   const [isSeekingStream, setIsSeekingStream] = useState(false);
-  const [probedMeta, setProbedMeta] = useState<{ durationSec?: number; audioTracks?: AudioTrack[] } | null>(null);
+  const [probedMeta, setProbedMeta] = useState<{
+    durationSec?: number;
+    audioTracks?: AudioTrack[];
+    subtitles?: SubtitleTrack[];
+  } | null>(null);
+  const [hlsTelemetry, setHlsTelemetry] = useState<{ height: number; bufferAheadSec: number }>({
+    height: 1080,
+    bufferAheadSec: 0,
+  });
+  const [showStatsHud, setShowStatsHud] = useState(false);
+  const [showShortcutsHud, setShowShortcutsHud] = useState(false);
+  const [engineStats, setEngineStats] = useState<EngineStatsSnapshot | null>(null);
+  const [droppedFrames, setDroppedFrames] = useState(0);
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeSubId, setActiveSubId] = useState<string>('off');
   const [selectedAudioIndex, setSelectedAudioIndex] = useState<number | null>(null);
   const [streamMode, setStreamMode] = useState<
-    'default' | 'remux' | 'transcode-1080' | 'transcode-720' | 'transcode-480'
+    'default' | 'remux' | 'transcode-1080-high' | 'transcode-1080' | 'transcode-720' | 'transcode-480'
   >('default');
   const [syncBadge, setSyncBadge] = useState<{ label: string; ok: boolean }>({ label: 'In Sync', ok: true });
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
@@ -341,7 +391,8 @@ export function SyncedPlayer({
 
     const expectedAtJoin = computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current);
     const targetAtJoin = Math.max(0, expectedAtJoin - (playback.status === 'playing' ? syncDelaySec : 0));
-    if (willUseServerSeek && Number.isFinite(targetAtJoin) && targetAtJoin > 3) {
+    hlsResumeSecRef.current = targetAtJoin > 1 ? targetAtJoin : 0;
+    if (!ffmpegAvailable && willUseServerSeek && Number.isFinite(targetAtJoin) && targetAtJoin > 3) {
       const lead = playback.status === 'playing' ? Math.min(2, measuredLeadSecRef.current) : 0;
       const startSec = Math.max(0, Math.floor(targetAtJoin + lead));
       setStreamStartOffset(startSec);
@@ -377,12 +428,17 @@ export function SyncedPlayer({
         const base = getApiBaseUrl(serverUrl);
         const res = await fetch(`${base}/api/torrents/${infoHash}/files/${fileIndex}/meta`);
         if (!res.ok || cancelled) return;
-        const data = (await res.json()) as { durationSec?: number; audioTracks?: AudioTrack[] };
+        const data = (await res.json()) as {
+          durationSec?: number;
+          audioTracks?: AudioTrack[];
+          subtitles?: SubtitleTrack[];
+        };
         if (cancelled) return;
-        if (data.durationSec || (data.audioTracks && data.audioTracks.length > 0)) {
+        if (data.durationSec || data.audioTracks?.length || data.subtitles?.length) {
           setProbedMeta((prev) => ({
             durationSec: data.durationSec || prev?.durationSec,
             audioTracks: data.audioTracks?.length ? data.audioTracks : prev?.audioTracks,
+            subtitles: data.subtitles?.length ? data.subtitles : prev?.subtitles,
           }));
         }
         return Boolean(data.durationSec);
@@ -413,9 +469,51 @@ export function SyncedPlayer({
     };
   }, [media?.id, media?.durationSec, media?.sourceType, media?.streamUrl, serverUrl]);
 
-  // On Android/mobile OR remote public tunnels, Auto Stream uses bandwidth-capped 720p CFR transcode (~1.5 Mbps)
-  // so 6–10 GB BluRay MKVs never saturate tunnels or desync Android MediaCodec!
+  // Shared Multi-Tier ABR VOD HLS playlist URL (used for BOTH Host & Friends by default whenever FFmpeg is available!):
+  // - Default 'default' mode loads master.m3u8 (ABR ladder: 1080p High 4.5M / 1080p Crisp 2.4M / 720p Smooth 1.3M)
+  //   so Localhost/LAN/Tailscale BOTH lock onto identical 1080p High (CRF 19), while public tunnels auto-adapt seamlessly!
+  const hlsPlaylistUrl = useMemo(() => {
+    if (!media || !ffmpegAvailable || streamMode === 'remux') return '';
+    if (media.sourceType !== 'local' && media.sourceType !== 'torrent') return '';
+
+    const params = new URLSearchParams();
+    if (selectedAudioIndex !== null) {
+      params.set('audio', String(selectedAudioIndex));
+    }
+
+    const useMasterAbr = streamMode === 'default';
+    if (!useMasterAbr) {
+      const q =
+        streamMode === 'transcode-480'
+          ? '480'
+          : streamMode === 'transcode-720'
+            ? '720'
+            : streamMode === 'transcode-1080'
+              ? '1080'
+              : '1080-high';
+      params.set('quality', q);
+    }
+    const qs = params.toString();
+    const manifestName = useMasterAbr ? 'master.m3u8' : 'index.m3u8';
+
+    if (media.sourceType === 'torrent') {
+      const m = media.streamUrl.match(/\/api\/torrents\/([^/]+)\/files\/(\d+)\/stream/);
+      if (!m) return '';
+      return resolveMediaUrl(
+        `/api/hls/torrent/${m[1]}/${m[2]}/${manifestName}${qs ? `?${qs}` : ''}`,
+        serverUrl
+      );
+    }
+    const m = media.streamUrl.match(/\/api\/media\/([^/]+)\/stream/);
+    if (!m) return '';
+    return resolveMediaUrl(`/api/hls/local/${m[1]}/${manifestName}${qs ? `?${qs}` : ''}`, serverUrl);
+  }, [media?.id, media?.sourceType, media?.streamUrl, ffmpegAvailable, streamMode, selectedAudioIndex, serverUrl]);
+
+  const isHlsStream = Boolean(hlsPlaylistUrl) && typeof window !== 'undefined';
+
+  // On Android/mobile OR remote public tunnels (when NOT using HLS), fallback stream uses transcode
   const effectiveAutoUsesTranscode =
+    !isHlsStream &&
     (isMobileDevice || isRemoteTunnel) &&
     ffmpegAvailable &&
     streamMode === 'default' &&
@@ -427,9 +525,11 @@ export function SyncedPlayer({
       media!.streamUrl.includes('mode=transcode'));
 
   const isServerSeekStream =
+    !isHlsStream &&
     Boolean(media) &&
     (media!.sourceType === 'local' || media!.sourceType === 'torrent') &&
     (streamMode === 'remux' ||
+      streamMode === 'transcode-1080-high' ||
       streamMode === 'transcode-1080' ||
       streamMode === 'transcode-720' ||
       streamMode === 'transcode-480' ||
@@ -496,8 +596,8 @@ export function SyncedPlayer({
       return;
     }
 
-    // Live FFmpeg remux/transcode streams don't have a fixed Content-Length -> use smart streaming buffer
-    if (networkStreamUrl.includes('mode=remux') || networkStreamUrl.includes('mode=transcode')) {
+    // Live FFmpeg remux/transcode or HLS streams manage their own deep streaming buffer
+    if (isHlsStream || networkStreamUrl.includes('mode=remux') || networkStreamUrl.includes('mode=transcode')) {
       setPreloadState({ status: 'streaming-only', pct: 0, loadedMB: 0, totalMB: 0, speedMBs: 0 });
       return;
     }
@@ -598,11 +698,146 @@ export function SyncedPlayer({
   }, [media?.id, networkStreamUrl, zeroLagEnabled]);
 
   // Prevent double-downloading! While optional 100% RAM cache is fetching, don't compete with <video>
-  const effectiveVideoSrc = zeroLagEnabled
-    ? preloadState.status === 'loading'
-      ? ''
-      : preloadedBlobUrl || networkStreamUrl
-    : networkStreamUrl;
+  const effectiveVideoSrc = isHlsStream
+    ? ''
+    : zeroLagEnabled
+      ? preloadState.status === 'loading'
+        ? ''
+        : preloadedBlobUrl || networkStreamUrl
+      : networkStreamUrl;
+
+  // Attach lazy-loaded hls.js for shared high-quality VOD HLS playback (60-180s buffer, auto-retry, native seeking!)
+  useEffect(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    const video = videoRef.current;
+    if (!video || !isHlsStream || !hlsPlaylistUrl) return;
+
+    let cancelled = false;
+    const initialStart =
+      hlsResumeSecRef.current > 1
+        ? hlsResumeSecRef.current
+        : Math.max(0, computeExpectedPositionSec(playback, Date.now(), clockOffsetRef.current) - (playback.status === 'playing' ? syncDelaySec : 0));
+    hlsResumeSecRef.current = 0;
+
+    void loadHlsCtor().then((Hls) => {
+      if (cancelled || !videoRef.current) return;
+      const vid = videoRef.current;
+
+      if (Hls.isSupported()) {
+        // On Localhost / LAN / Tailscale: start directly at 1080p High (4.5 Mbps CRF 19) for identical BluRay quality!
+        // On Serveo / Cloudflare public tunnels: start at 1080p Crisp (2.4 Mbps) and ABR-adapt smoothly with ZERO buffering!
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          startPosition: initialStart > 1 ? initialStart : -1,
+          startLevel: streamMode === 'default' ? (isRemoteTunnel ? 1 : 0) : -1,
+          abrEwmaDefaultEstimate: isRemoteTunnel ? 2_800_000 : 25_000_000,
+          abrBandWidthFactor: 0.85,
+          abrBandWidthUpFactor: 0.7,
+          maxBufferLength: 60,
+          maxMaxBufferLength: 180,
+          backBufferLength: 45,
+          maxBufferHole: 1.5,
+          highBufferWatchdogPeriod: 2,
+          nudgeMaxRetry: 12,
+          fragLoadingTimeOut: 35000,
+          fragLoadingMaxRetry: 15,
+          fragLoadingRetryDelay: 300,
+          manifestLoadingTimeOut: 15000,
+          manifestLoadingMaxRetry: 6,
+          levelLoadingMaxRetry: 6,
+        });
+        hlsRef.current = hls;
+        hls.loadSource(hlsPlaylistUrl);
+        hls.attachMedia(vid);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          setIsSeekingStream(false);
+          const startLvl = data.levels[hls.startLevel >= 0 ? hls.startLevel : 0];
+          if (startLvl?.height) {
+            setHlsTelemetry((prev) => ({ ...prev, height: startLvl.height }));
+          }
+          if (playbackStatusRef.current === 'playing') {
+            vid.play().then(() => setAutoplayBlocked(false)).catch(() => setAutoplayBlocked(true));
+          } else {
+            isLocallyBufferingRef.current = false;
+            onBufferingChange(false, undefined, true);
+          }
+        });
+
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+          const lvl = hls.levels[data.level];
+          if (lvl?.height) {
+            setHlsTelemetry((prev) => ({ ...prev, height: lvl.height }));
+          }
+        });
+
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            hls.startLoad();
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+          }
+        });
+        return;
+      }
+
+      // Safari / iOS native HLS fallback
+      if (vid.canPlayType('application/vnd.apple.mpegurl')) {
+        vid.src = hlsPlaylistUrl;
+        if (initialStart > 1) {
+          const onMeta = () => {
+            try {
+              vid.currentTime = initialStart;
+            } catch {
+              // ignore
+            }
+            vid.removeEventListener('loadedmetadata', onMeta);
+          };
+          vid.addEventListener('loadedmetadata', onMeta);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [hlsPlaylistUrl, isHlsStream, media?.id]);
+
+  // Poll /api/engine/stats ONLY when user opens the "Stats for Nerds" HUD (0 overhead when closed!)
+  useEffect(() => {
+    if (!showStatsHud) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const v = videoRef.current;
+        if (v && typeof v.getVideoPlaybackQuality === 'function') {
+          setDroppedFrames(v.getVideoPlaybackQuality().droppedVideoFrames || 0);
+        }
+        const base = getApiBaseUrl(serverUrl);
+        const res = await fetch(`${base}/api/engine/stats`, { cache: 'no-store' });
+        if (res.ok && active) {
+          setEngineStats((await res.json()) as EngineStatsSnapshot);
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [showStatsHud, serverUrl]);
 
   // Apply volume & voice ducking
   useEffect(() => {
@@ -613,6 +848,14 @@ export function SyncedPlayer({
     video.muted = muted;
   }, [volume, muted, voiceDucking, someoneSpeaking]);
 
+  const allSubtitles = useMemo(() => {
+    const base = media?.subtitles ?? [];
+    const extra = probedMeta?.subtitles ?? [];
+    if (!extra.length) return base;
+    const seen = new Set(base.map((s) => s.id));
+    return [...base, ...extra.filter((s) => !seen.has(s.id))];
+  }, [media?.subtitles, probedMeta?.subtitles]);
+
   // Manage active HTML5 text track
   useEffect(() => {
     const video = videoRef.current;
@@ -622,7 +865,7 @@ export function SyncedPlayer({
       const t = tracks[i];
       t.mode = t.id === activeSubId ? 'showing' : 'disabled';
     }
-  }, [activeSubId, media?.subtitles]);
+  }, [activeSubId, allSubtitles]);
 
   // External seek requests (e.g. clicking a timestamp in chat)
   useEffect(() => {
@@ -689,6 +932,15 @@ export function SyncedPlayer({
             triggerServerStreamJump(expected, playback.status === 'playing', true);
             isApplyingSyncRef.current = false;
             return;
+          }
+        }
+      } else if (isHlsStream) {
+        const drift = Math.abs(video.currentTime - targetPos);
+        if (video.readyState >= 1 && (isExplicitRoomUpdate ? drift > 1.5 : drift > 4.0)) {
+          try {
+            video.currentTime = targetPos;
+          } catch {
+            // ignore
           }
         }
       } else {
@@ -835,6 +1087,63 @@ export function SyncedPlayer({
         return;
       }
 
+      // Shared VOD HLS stream: ultra-smooth 60s buffer, NEVER interrupts playback with micro-jumps!
+      if (isHlsStream) {
+        const comfortSec = isNonLocalViewer ? 2.0 : 0.4;
+        if (absDrift <= comfortSec) {
+          if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
+          setSyncBadge({
+            label: isNonLocalViewer ? 'In Sync (Smooth)' : `In Sync ±${ms}ms`,
+            ok: true,
+          });
+          return;
+        }
+        // If target is already inside our 60s HLS buffer and drift > 4s -> instant 0ms seek!
+        if (absDrift > 4 && isLocalTimeBuffered(video, targetPos)) {
+          isApplyingSyncRef.current = true;
+          try {
+            video.currentTime = targetPos;
+          } catch {
+            // ignore
+          }
+          video.playbackRate = baseRate;
+          setSyncBadge({ label: isNonLocalViewer ? 'In Sync (Smooth)' : 'Synced', ok: true });
+          window.setTimeout(() => {
+            isApplyingSyncRef.current = false;
+          }, 250);
+          return;
+        }
+        // Within 15s: gentle buffer-safe speed glide ONLY when we have >= 5s buffered ahead
+        if (absDrift <= 15) {
+          if (driftSec < 0 && bufferedAhead < 5) {
+            if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
+            setSyncBadge({ label: 'Smooth Buffer', ok: true });
+          } else {
+            const factor = driftSec < 0 ? (absDrift > 5 ? 1.06 : 1.03) : absDrift > 5 ? 0.94 : 0.97;
+            const nextRate = Math.max(0.5, Math.min(2, Number((baseRate * factor).toFixed(2))));
+            if (video.playbackRate !== nextRate) video.playbackRate = nextRate;
+            setSyncBadge({ label: `Smoothing (${absDrift.toFixed(1)}s)`, ok: true });
+          }
+          return;
+        }
+        // Only hard-seek if truly > 15s off AND cooldown (15s) passed
+        if (sinceLastAutoJumpSec >= 15) {
+          lastAutoStreamSeekAtRef.current = now;
+          isApplyingSyncRef.current = true;
+          try {
+            video.currentTime = targetPos;
+          } catch {
+            // ignore
+          }
+          video.playbackRate = baseRate;
+          setSyncBadge({ label: 'Synced', ok: true });
+          window.setTimeout(() => {
+            isApplyingSyncRef.current = false;
+          }, 250);
+        }
+        return;
+      }
+
       // Direct HTTP Byte-Range stream (native MP4/WebM): buffer-safe sync
       if (isNonLocalViewer && absDrift <= 1.8) {
         if (video.playbackRate !== baseRate) video.playbackRate = baseRate;
@@ -882,6 +1191,14 @@ export function SyncedPlayer({
       if (!v) return;
       const end = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
       const ahead = end - v.currentTime;
+    if (isHlsStream) {
+      const roundedAhead = Math.max(0, Math.round(ahead));
+      setHlsTelemetry((prev) =>
+        prev.bufferAheadSec === roundedAhead && (!v.videoHeight || prev.height === v.videoHeight)
+          ? prev
+          : { height: v.videoHeight || prev.height, bufferAheadSec: roundedAhead }
+      );
+    }
       if (v.readyState >= 3 || ahead >= 2.5 || (playbackStatusRef.current === 'paused' && v.readyState >= 2)) {
         isLocallyBufferingRef.current = false;
         onBufferingChange(false, undefined, true);
@@ -896,23 +1213,65 @@ export function SyncedPlayer({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Keyboard shortcuts (Space, Left/Right, F) using stable ref so listener attaches once
-  const keyActionsRef = useRef({ togglePlay: () => {}, seekBy: (_d: number) => {}, toggleFullscreen: () => {}, hasMedia: false });
+  // Full power-user keyboard shortcuts using a single stable listener
+  const keyActionsRef = useRef({
+    togglePlay: () => {},
+    seekBy: (_d: number) => {},
+    toggleFullscreen: () => {},
+    togglePip: () => {},
+    toggleCinema: () => {},
+    toggleMute: () => {},
+    stepVolume: (_delta: number) => {},
+    toggleSubtitles: () => {},
+    toggleStats: () => {},
+    toggleShortcuts: () => {},
+    hasMedia: false,
+  });
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '?') {
+        e.preventDefault();
+        keyActionsRef.current.toggleShortcuts();
+        return;
+      }
       if (!keyActionsRef.current.hasMedia) return;
+      const k = e.key.toLowerCase();
       if (e.code === 'Space') {
         e.preventDefault();
         keyActionsRef.current.togglePlay();
       } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
         keyActionsRef.current.seekBy(5);
       } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
         keyActionsRef.current.seekBy(-5);
-      } else if (e.key.toLowerCase() === 'f') {
+      } else if (e.code === 'ArrowUp') {
+        e.preventDefault();
+        keyActionsRef.current.stepVolume(0.1);
+      } else if (e.code === 'ArrowDown') {
+        e.preventDefault();
+        keyActionsRef.current.stepVolume(-0.1);
+      } else if (k === 'l') {
+        keyActionsRef.current.seekBy(10);
+      } else if (k === 'j') {
+        keyActionsRef.current.seekBy(-10);
+      } else if (k === 's') {
+        keyActionsRef.current.seekBy(85);
+      } else if (k === 'm') {
+        keyActionsRef.current.toggleMute();
+      } else if (k === 'f') {
         keyActionsRef.current.toggleFullscreen();
+      } else if (k === 'p') {
+        keyActionsRef.current.togglePip();
+      } else if (k === 't') {
+        keyActionsRef.current.toggleCinema();
+      } else if (k === 'i') {
+        keyActionsRef.current.toggleStats();
+      } else if (k === 'c') {
+        keyActionsRef.current.toggleSubtitles();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -978,7 +1337,35 @@ export function SyncedPlayer({
     }
   };
 
-  keyActionsRef.current = { togglePlay, seekBy, toggleFullscreen, hasMedia: Boolean(media) };
+  const togglePip = () => {
+    const v = videoRef.current as (HTMLVideoElement & { requestPictureInPicture?: () => Promise<unknown> }) | null;
+    if (!v || !document.pictureInPictureEnabled) return;
+    if (document.pictureInPictureElement) {
+      void document.exitPictureInPicture().catch(() => {});
+    } else {
+      void v.requestPictureInPicture?.().catch(() => {});
+    }
+  };
+
+  keyActionsRef.current = {
+    togglePlay,
+    seekBy,
+    toggleFullscreen,
+    togglePip,
+    toggleCinema: () => onToggleCinemaFocus?.(),
+    toggleMute: () => setMuted((m) => !m),
+    stepVolume: (delta: number) => {
+      setMuted(false);
+      setVolume((v) => Math.max(0, Math.min(1, Number((v + delta).toFixed(2)))));
+    },
+    toggleSubtitles: () => {
+      if (activeSubId !== 'off') setActiveSubId('off');
+      else if (allSubtitles.length > 0) setActiveSubId(allSubtitles[0].id);
+    },
+    toggleStats: () => setShowStatsHud((s) => !s),
+    toggleShortcuts: () => setShowShortcutsHud((s) => !s),
+    hasMedia: Boolean(media),
+  };
 
   const handleUploadSubtitle = async (file: File) => {
     const form = new FormData();
@@ -1009,6 +1396,14 @@ export function SyncedPlayer({
       setBufferedPct(pct);
     }
     const ahead = end - v.currentTime;
+    if (isHlsStream) {
+      const roundedAhead = Math.max(0, Math.round(ahead));
+      setHlsTelemetry((prev) =>
+        prev.bufferAheadSec === roundedAhead && (!v.videoHeight || prev.height === v.videoHeight)
+          ? prev
+          : { height: v.videoHeight || prev.height, bufferAheadSec: roundedAhead }
+      );
+    }
 
     // Crucial fix: clear stuck "Buffering..." even while room is PAUSED (e.g. Auto-Pause when a friend buffers)
     // as soon as the browser buffers 3.5+ seconds ahead or reaches HAVE_FUTURE_DATA!
@@ -1036,27 +1431,31 @@ export function SyncedPlayer({
 
   const handleSelectAudioTrack = (trackIndex: number, kind?: 'sub' | 'dub' | 'tagalog' | 'other') => {
     const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
-    if (resumeSec > 1) {
+    if (isHlsStream) {
+      hlsResumeSecRef.current = resumeSec;
+    } else if (resumeSec > 1) {
       setStreamStartOffset(resumeSec);
       setIsSeekingStream(true);
     }
     setSelectedAudioIndex(trackIndex);
-    if (kind === 'sub' && media && media.subtitles.length > 0) {
-      setActiveSubId(media.subtitles[0].id);
+    if (kind === 'sub' && allSubtitles.length > 0) {
+      setActiveSubId(allSubtitles[0].id);
     } else if (kind === 'dub' || kind === 'tagalog') {
       setActiveSubId('off');
     }
   };
 
   const handleChangeStreamMode = (
-    nextMode: 'default' | 'remux' | 'transcode-1080' | 'transcode-720' | 'transcode-480'
+    nextMode: 'default' | 'remux' | 'transcode-1080-high' | 'transcode-1080' | 'transcode-720' | 'transcode-480'
   ) => {
     const resumeSec = Math.max(0, Math.floor(getRealCurrentTime()));
-    if (nextMode !== 'default' && resumeSec > 1) {
+    if (nextMode !== 'remux' && ffmpegAvailable) {
+      hlsResumeSecRef.current = resumeSec;
+      setStreamStartOffset(0);
+      setIsSeekingStream(false);
+    } else if (nextMode === 'remux' && resumeSec > 1) {
       setStreamStartOffset(resumeSec);
       setIsSeekingStream(true);
-    } else if (nextMode === 'default') {
-      setStreamStartOffset(isRemoteTunnel && resumeSec > 1 ? resumeSec : 0);
     }
     setStreamMode(nextMode);
   };
@@ -1093,8 +1492,8 @@ export function SyncedPlayer({
         <>
           <video
             ref={videoRef}
-            key={effectiveVideoSrc}
-            src={effectiveVideoSrc}
+            key={isHlsStream ? `hls-${media.id}` : effectiveVideoSrc}
+            src={isHlsStream ? undefined : effectiveVideoSrc}
             preload="auto"
             crossOrigin="anonymous"
             playsInline
@@ -1143,7 +1542,7 @@ export function SyncedPlayer({
             onTimeUpdate={(e) => {
               const realTime = effectiveOffset + e.currentTarget.currentTime;
               setCurrentTime(realTime);
-              onTimeUpdateExternal?.(realTime);
+              publishVideoTime(realTime);
               updateNativeBuffer(e.currentTarget);
             }}
             onWaiting={(e) => {
@@ -1154,6 +1553,14 @@ export function SyncedPlayer({
                 if (playbackStatusRef.current !== 'playing') return;
                 const end = v.buffered.length > 0 ? v.buffered.end(v.buffered.length - 1) : 0;
                 const ahead = end - v.currentTime;
+    if (isHlsStream) {
+      const roundedAhead = Math.max(0, Math.round(ahead));
+      setHlsTelemetry((prev) =>
+        prev.bufferAheadSec === roundedAhead && (!v.videoHeight || prev.height === v.videoHeight)
+          ? prev
+          : { height: v.videoHeight || prev.height, bufferAheadSec: roundedAhead }
+      );
+    }
                 if (v.readyState >= 3 && ahead >= 1.5) return;
                 isLocallyBufferingRef.current = true;
                 onBufferingChange(true);
@@ -1238,7 +1645,7 @@ export function SyncedPlayer({
             }}
             className="w-full h-full object-contain cursor-pointer"
           >
-            {media.subtitles.map((sub) => (
+            {allSubtitles.map((sub) => (
               <track
                 key={`${sub.id}-${effectiveOffset}`}
                 id={sub.id}
@@ -1291,14 +1698,32 @@ export function SyncedPlayer({
                   {syncBadge.label}
                 </span>
 
-                {preloadState.status === 'ready' && (
+                {isHlsStream && (
+                  <button
+                    type="button"
+                    onClick={() => setShowStatsHud((v) => !v)}
+                    title="Click (or press I) to toggle live Engine & Buffer Stats"
+                    className={`hidden sm:inline-flex text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold border items-center gap-1 shrink-0 cursor-pointer transition hover:bg-white/15 ${
+                      hlsTelemetry.bufferAheadSec >= 12
+                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-500/35'
+                        : hlsTelemetry.bufferAheadSec >= 4
+                          ? 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+                          : 'bg-white/10 text-zinc-200 border-white/15'
+                    }`}
+                  >
+                    <Activity className="w-3 h-3" />
+                    {hlsTelemetry.height || 1080}p · {hlsTelemetry.bufferAheadSec}s buf
+                  </button>
+                )}
+
+                {!isHlsStream && preloadState.status === 'ready' && (
                   <span className="hidden sm:inline-flex text-[10px] px-2 py-0.5 rounded-full font-semibold bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 items-center gap-1 shrink-0">
                     <Zap className="w-3 h-3" />
                     100% Preloaded
                   </span>
                 )}
 
-                {preloadState.status === 'loading' && (
+                {!isHlsStream && preloadState.status === 'loading' && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-violet-500/25 text-violet-200 border border-violet-400/40 flex items-center gap-1 shrink-0">
                     <Loader2 className="w-3 h-3 animate-spin" />
                     {preloadState.pct}%
@@ -1380,19 +1805,21 @@ export function SyncedPlayer({
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() => setZeroLagEnabled((v) => !v)}
-                title="Optional 100% RAM Cache: downloads full episode into memory for zero-lag seeking (Fast Stream is on by default)"
-                className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border backdrop-blur transition cursor-pointer shrink-0 ${
-                  zeroLagEnabled
-                    ? 'wl-pill-active'
-                    : 'bg-black/55 border-white/15 text-zinc-400 hover:text-white'
-                }`}
-              >
-                <HardDriveDownload className="w-3.5 h-3.5" />
-                <span className="hidden lg:inline">{zeroLagEnabled ? 'RAM Cache' : 'Fast Stream'}</span>
-              </button>
+              {!isHlsStream && (
+                <button
+                  type="button"
+                  onClick={() => setZeroLagEnabled((v) => !v)}
+                  title="Optional 100% RAM Cache: downloads full episode into memory for zero-lag seeking (Fast Stream is on by default)"
+                  className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 border backdrop-blur transition cursor-pointer shrink-0 ${
+                    zeroLagEnabled
+                      ? 'wl-pill-active'
+                      : 'bg-black/55 border-white/15 text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <HardDriveDownload className="w-3.5 h-3.5" />
+                  <span className="hidden lg:inline">{zeroLagEnabled ? 'RAM Cache' : 'Fast Stream'}</span>
+                </button>
+              )}
 
               {(media.sourceType === 'local' || media.sourceType === 'torrent') && ffmpegAvailable && (
                 <select
@@ -1402,21 +1829,21 @@ export function SyncedPlayer({
                       e.target.value as
                         | 'default'
                         | 'remux'
+                        | 'transcode-1080-high'
                         | 'transcode-1080'
                         | 'transcode-720'
                         | 'transcode-480'
                     )
                   }
-                  title="Stream quality & bandwidth mode"
+                  title="Stream quality & adaptive engine mode"
                   className="bg-black/70 border border-white/15 text-[11px] text-slate-200 rounded-lg px-2 py-1 outline-none cursor-pointer backdrop-blur shrink-0 max-w-36 sm:max-w-none"
                 >
-                  <option value="default">
-                    {isRemoteTunnel || isMobileDevice ? 'Auto (1080p HD)' : 'Auto (Original)'}
-                  </option>
-                  <option value="remux">Original (Max Quality)</option>
-                  <option value="transcode-1080">1080p HD (Smooth)</option>
+                  <option value="default">Auto (1080p ABR)</option>
+                  <option value="transcode-1080-high">1080p High (Max)</option>
+                  <option value="transcode-1080">1080p Crisp</option>
                   <option value="transcode-720">720p Smooth</option>
                   <option value="transcode-480">480p Data Saver</option>
+                  <option value="remux">Original (Direct Remux)</option>
                 </select>
               )}
 
@@ -1430,6 +1857,75 @@ export function SyncedPlayer({
               </button>
             </div>
           </div>
+
+          {/* Live "Stats for Nerds" Engine Overlay (toggle via I key or clicking the 1080p · Xs buf pill) */}
+          {showStatsHud && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute top-14 left-3 z-20 w-72 rounded-xl bg-black/85 border border-white/15 backdrop-blur-md p-3 text-[11px] font-mono text-zinc-200 shadow-2xl space-y-1.5"
+            >
+              <div className="flex items-center justify-between border-b border-white/10 pb-1.5 mb-1">
+                <span className="font-bold text-white flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                  WLauncher Engine Stats
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowStatsHud(false)}
+                  className="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex justify-between"><span className="text-zinc-400">Engine</span><span>{isHlsStream ? 'Shared ABR HLS' : 'Direct Stream'}</span></div>
+              <div className="flex justify-between"><span className="text-zinc-400">Resolution</span><span>{videoRef.current?.videoWidth || 1920}×{videoRef.current?.videoHeight || hlsTelemetry.height || 1080}</span></div>
+              <div className="flex justify-between"><span className="text-zinc-400">Buffer Ahead</span><span className="text-emerald-300">{hlsTelemetry.bufferAheadSec}s</span></div>
+              <div className="flex justify-between"><span className="text-zinc-400">Dropped Frames</span><span>{droppedFrames}</span></div>
+              <div className="flex justify-between"><span className="text-zinc-400">Sync State</span><span>{syncBadge.label}</span></div>
+              {engineStats && (
+                <>
+                  <div className="border-t border-white/10 my-1" />
+                  <div className="flex justify-between"><span className="text-zinc-400">Server RAM Cache</span><span className="text-emerald-300">{engineStats.hls.ramCacheMB}/{engineStats.hls.ramCacheLimitMB} MB ({engineStats.hls.cacheHitRatePct}% hit)</span></div>
+                  <div className="flex justify-between"><span className="text-zinc-400">FFmpeg Workers</span><span>{engineStats.hls.activeWorkers} active · {engineStats.hls.cachedSegments} segs</span></div>
+                  <div className="flex justify-between"><span className="text-zinc-400">Host Process RAM</span><span>{engineStats.memoryMB} MB</span></div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Keyboard Shortcuts Cheat Sheet (? key) */}
+          {showShortcutsHud && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="absolute top-14 right-3 z-20 w-72 rounded-xl bg-black/90 border border-white/15 backdrop-blur-md p-3.5 text-xs text-zinc-200 shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
+                <span className="font-bold text-white flex items-center gap-1.5">
+                  <Keyboard className="w-3.5 h-3.5 text-zinc-300" />
+                  Keyboard Shortcuts
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowShortcutsHud(false)}
+                  className="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-y-1.5 text-[11px]">
+                <span className="text-zinc-400">Space</span><span className="text-right">Play / Pause</span>
+                <span className="text-zinc-400">← / →</span><span className="text-right">Seek ±5s</span>
+                <span className="text-zinc-400">J / L</span><span className="text-right">Seek ±10s</span>
+                <span className="text-zinc-400">S</span><span className="text-right">Skip OP (+85s)</span>
+                <span className="text-zinc-400">↑ / ↓ / M</span><span className="text-right">Volume / Mute</span>
+                <span className="text-zinc-400">C</span><span className="text-right">Toggle Subtitles</span>
+                <span className="text-zinc-400">T</span><span className="text-right">Cinema Focus Mode</span>
+                <span className="text-zinc-400">P</span><span className="text-right">Picture-in-Picture</span>
+                <span className="text-zinc-400">F</span><span className="text-right">Fullscreen</span>
+                <span className="text-zinc-400">I / ?</span><span className="text-right">Stats / Shortcuts</span>
+              </div>
+            </div>
+          )}
 
           {/* In-Player Season & Episode Switcher Panel */}
           {epDrawerOpen && (
@@ -1835,6 +2331,16 @@ export function SyncedPlayer({
                   +30s
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => seekBy(85)}
+                  disabled={!canControl}
+                  className="hidden sm:inline-flex px-1.5 py-1 rounded-lg hover:bg-white/10 disabled:opacity-40 text-[11px] font-mono font-bold text-zinc-200 cursor-pointer"
+                  title="Skip Anime Opening (+85s · Shortcut: S)"
+                >
+                  +85s OP
+                </button>
+
                 {queueCount > 0 && canControl && (
                   <button
                     type="button"
@@ -1932,7 +2438,7 @@ export function SyncedPlayer({
                     className="bg-transparent text-[11px] text-slate-200 px-1.5 py-1 outline-none cursor-pointer max-w-[88px] sm:max-w-28"
                   >
                     <option value="off" className="bg-[#111524]">Subs: Off</option>
-                    {media.subtitles.map((s) => (
+                    {allSubtitles.map((s) => (
                       <option key={s.id} value={s.id} className="bg-[#111524]">
                         {s.label}
                       </option>
@@ -1983,6 +2489,39 @@ export function SyncedPlayer({
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowShortcutsHud((v) => !v)}
+                  className={`hidden md:inline-flex p-1.5 rounded-lg cursor-pointer transition ${
+                    showShortcutsHud ? 'bg-white/20 text-white' : 'hover:bg-white/10 text-slate-300'
+                  }`}
+                  title="Keyboard Shortcuts (?)"
+                >
+                  <Keyboard className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={togglePip}
+                  className="hidden sm:inline-flex p-1.5 rounded-lg hover:bg-white/10 text-slate-300 cursor-pointer"
+                  title="Picture-in-Picture (P)"
+                >
+                  <PictureInPicture2 className="w-3.5 h-3.5" />
+                </button>
+
+                {onToggleCinemaFocus && (
+                  <button
+                    type="button"
+                    onClick={onToggleCinemaFocus}
+                    className={`hidden md:inline-flex p-1.5 rounded-lg cursor-pointer transition ${
+                      cinemaFocus ? 'wl-btn-accent' : 'hover:bg-white/10 text-slate-300'
+                    }`}
+                    title={cinemaFocus ? 'Exit Cinema Focus Mode (T)' : 'Cinema Focus Mode — hide sidebars (T)'}
+                  >
+                    {cinemaFocus ? <PanelLeftOpen className="w-3.5 h-3.5" /> : <PanelLeftClose className="w-3.5 h-3.5" />}
+                  </button>
+                )}
 
                 <button
                   type="button"

@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { AudioTrack, MediaItem, SubtitleTrack } from '@wlauncher/shared';
+import type { HlsQuality } from './hlsManager.js';
 
 export interface RegisteredFile {
   id: string;
@@ -16,6 +17,7 @@ export interface RegisteredFile {
   mimeType: string;
   sizeBytes: number;
   ext: string;
+  durationSec?: number;
   needsVideoTranscode?: boolean;
   bitrateBps?: number;
 }
@@ -542,6 +544,7 @@ export class MediaManager {
     const probed = this.probeFileMetadata(id, resolved);
     const reg = this.files.get(id);
     if (reg) {
+      reg.durationSec = probed.durationSec;
       reg.needsVideoTranscode = probed.needsVideoTranscode;
       reg.bitrateBps = probed.bitrateBps;
     }
@@ -600,6 +603,38 @@ export class MediaManager {
 
   listRegisteredMedia(): RegisteredFile[] {
     return Array.from(this.files.values());
+  }
+
+  getHlsSourceDescriptor(
+    id: string,
+    audioIdx: number | null,
+    quality: HlsQuality
+  ): {
+    sourceKey: string;
+    input: string;
+    isHttpInput: boolean;
+    durationSec: number;
+    audioMap: string;
+    quality: HlsQuality;
+  } | null {
+    const entry = this.files.get(id);
+    if (!entry || !fs.existsSync(entry.filePath)) return null;
+    if (!entry.durationSec) {
+      const probed = this.probeFileMetadata(id, entry.filePath);
+      entry.durationSec = probed.durationSec;
+    }
+    const audioMap =
+      audioIdx !== null && Number.isInteger(audioIdx) && audioIdx >= 0 && audioIdx <= 64
+        ? `0:${audioIdx}`
+        : '0:a:0?';
+    return {
+      sourceKey: `local:${id}`,
+      input: entry.filePath,
+      isHttpInput: false,
+      durationSec: entry.durationSec || 7200,
+      audioMap,
+      quality,
+    };
   }
 
   streamMedia(req: FastifyRequest, reply: FastifyReply, id: string): void {
