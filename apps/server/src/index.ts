@@ -23,6 +23,7 @@ import { TorrentManager } from './torrentManager.js';
 import { ProviderManager } from './providerManager.js';
 import { HlsManager, parseHlsQuality } from './hlsManager.js';
 import { TailscaleManager } from './tailscaleManager.js';
+import { ProwlarrManager } from './prowlarrManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -150,13 +151,21 @@ async function main() {
   const providerManager = new ProviderManager(DATA_DIR);
   const hlsManager = new HlsManager(DATA_DIR, mediaManager.ffmpegPath);
   const tailscaleManager = new TailscaleManager(PORT);
+  const prowlarrManager = new ProwlarrManager(DATA_DIR);
+
+  // Automatically download, start & sync Prowlarr in the background on Windows 11 hosts
+  if (process.env.WLAUNCHER_NO_AUTO_PROWLARR !== '1') {
+    void prowlarrManager.ensureReadyInBackground((apiKey) => {
+      void providerManager.syncFromProwlarr(prowlarrManager.getUrl(), apiKey).catch(() => {});
+    });
+  }
 
   // --- REST API ---
 
   app.get('/api/info', async (req) => {
     const info: ServerInfo = {
       appName: 'WLauncher',
-      version: '0.1.0',
+      version: '1.0.0',
       port: PORT,
       ffmpegAvailable: Boolean(mediaManager.ffmpegPath),
       cloudflaredAvailable: tunnelManager.isCloudflaredAvailable(),
@@ -239,7 +248,7 @@ async function main() {
 
         const res = await fetch(url, {
           redirect: 'follow',
-          headers: { 'User-Agent': 'WLauncher-Updater/0.1.0' },
+          headers: { 'User-Agent': 'WLauncher-Updater/1.0.0' },
           signal: AbortSignal.timeout(180_000),
         });
         if (!res.ok || !res.body) {
@@ -990,6 +999,92 @@ async function main() {
     return tailscaleManager.connect();
   });
 
+  // --- Built-in Prowlarr Auto-Downloader & In-App Source Store API (Localhost Only) ---
+
+  app.get('/api/prowlarr/status', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can inspect Prowlarr.' });
+    }
+    return prowlarrManager.getStatus();
+  });
+
+  app.post('/api/prowlarr/install', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can install Prowlarr.' });
+    }
+    void prowlarrManager.ensureReadyInBackground((apiKey) => {
+      void providerManager.syncFromProwlarr(prowlarrManager.getUrl(), apiKey).catch(() => {});
+    });
+    return prowlarrManager.getStatus();
+  });
+
+  app.get('/api/prowlarr/catalog', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can browse Prowlarr sources.' });
+    }
+    const query = req.query as { q?: string; privacy?: string };
+    try {
+      return await prowlarrManager.browseCatalog(query.q || '', query.privacy || 'public');
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/prowlarr/install-indexer', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can install Prowlarr sources.' });
+    }
+    const body = req.body as { definitionName?: string };
+    if (!body?.definitionName?.trim()) {
+      return reply.code(400).send({ error: 'definitionName is required.' });
+    }
+    try {
+      const installed = await prowlarrManager.installIndexer(body.definitionName.trim());
+      const apiKey = prowlarrManager.getApiKey();
+      let providers = providerManager.listProviders();
+      if (apiKey) {
+        const synced = await providerManager.syncFromProwlarr(prowlarrManager.getUrl(), apiKey);
+        providers = synced.providers;
+      }
+      return { ok: true, indexer: installed, providers };
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/prowlarr/indexer/:id', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can remove Prowlarr sources.' });
+    }
+    const { id } = req.params as { id: string };
+    const numId = Number(id);
+    if (!Number.isInteger(numId) || numId <= 0) {
+      return reply.code(400).send({ error: 'Invalid indexer id.' });
+    }
+    try {
+      await prowlarrManager.removeIndexer(numId);
+      providerManager.removeProvider(`prowlarr-${numId}`);
+      return { ok: true, providers: providerManager.listProviders() };
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/prowlarr/sync', async (req, reply) => {
+    if (!isLocalHostRequest(req.ip, req.headers)) {
+      return reply.code(403).send({ error: 'Only the local desktop host can sync Prowlarr sources.' });
+    }
+    const apiKey = prowlarrManager.getApiKey();
+    if (!apiKey) {
+      return reply.code(400).send({ error: 'Prowlarr API key not ready yet. Wait for Prowlarr to finish starting.' });
+    }
+    try {
+      return await providerManager.syncFromProwlarr(prowlarrManager.getUrl(), apiKey);
+    } catch (err) {
+      return reply.code(400).send({ error: (err as Error).message });
+    }
+  });
+
   // --- Serve built Web SPA on the same single port when built (with fast gzip for remote website visitors) ---
 
   if (fs.existsSync(WEB_DIST_DIR)) {
@@ -1434,6 +1529,7 @@ async function main() {
 
   const shutdown = () => {
     tunnelManager.stop();
+    prowlarrManager.stop();
     hlsManager.destroy();
     torrentManager.destroy();
     process.exit(0);

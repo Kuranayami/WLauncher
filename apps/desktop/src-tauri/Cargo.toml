@@ -1,6 +1,6 @@
 [package]
 name = "wlauncher-desktop"
-version = "0.1.0"
+version = "1.0.0"
 description = "WLauncher — Windows 11 Desktop Host & Watch-Together App"
 authors = ["WLauncher"]
 edition = "2021"

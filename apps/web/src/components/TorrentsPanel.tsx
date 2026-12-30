@@ -27,6 +27,8 @@ import {
   formatSeasonEpisode,
   parseEpisodeMeta,
   type MediaItem,
+  type ProwlarrCatalogEntry,
+  type ProwlarrStatus,
   type TorrentInfo,
   type TorrentProvider,
   type TorrentSearchResponse,
@@ -104,6 +106,17 @@ export function TorrentsPanel({
   const [bridgeKey, setBridgeKey] = useState('');
   const [syncingBridge, setSyncingBridge] = useState(false);
 
+  // Built-in Prowlarr Auto-Downloader & In-App Source Store state
+  const [prowlarrStatus, setProwlarrStatus] = useState<ProwlarrStatus | null>(null);
+  const [prowlarrCatalog, setProwlarrCatalog] = useState<ProwlarrCatalogEntry[]>([]);
+  const [prowlarrCatalogTotal, setProwlarrCatalogTotal] = useState(0);
+  const [prowlarrQuery, setProwlarrQuery] = useState('');
+  const [prowlarrPrivacy, setProwlarrPrivacy] = useState<'public' | 'all' | 'semi-private' | 'private'>('public');
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [busyIndexerDef, setBusyIndexerDef] = useState<string | null>(null);
+  const [autoSyncingProwlarr, setAutoSyncingProwlarr] = useState(false);
+  const [showManualBridge, setShowManualBridge] = useState(false);
+
   // Torrent browser search state
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedProviderFilter, setSelectedProviderFilter] = useState<string>('all');
@@ -142,6 +155,118 @@ export function TorrentsPanel({
       if (bridgeRes.ok) setBridgeStatus(await bridgeRes.json());
     } catch {
       // ignore
+    }
+  };
+
+  const fetchProwlarrStatus = async () => {
+    if (!isLocalHost) return;
+    try {
+      const res = await fetch(`${base}/api/prowlarr/status`, { cache: 'no-store' });
+      if (res.ok) {
+        const data: ProwlarrStatus = await res.json();
+        setProwlarrStatus(data);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const fetchProwlarrCatalog = async (q = prowlarrQuery, privacy = prowlarrPrivacy) => {
+    if (!isLocalHost) return;
+    setLoadingCatalog(true);
+    try {
+      const qs = new URLSearchParams({ privacy });
+      if (q.trim()) qs.set('q', q.trim());
+      const res = await fetch(`${base}/api/prowlarr/catalog?${qs.toString()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          items: ProwlarrCatalogEntry[];
+          installedCount: number;
+          totalCount: number;
+        };
+        setProwlarrCatalog(data.items ?? []);
+        setProwlarrCatalogTotal(data.totalCount ?? 0);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingCatalog(false);
+    }
+  };
+
+  const handleInstallProwlarrApp = async () => {
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/prowlarr/install`, { method: 'POST' });
+      if (res.ok) {
+        setProwlarrStatus(await res.json());
+      }
+    } catch {
+      setError('Could not start automatic Prowlarr download.');
+    }
+  };
+
+  const handleAutoSyncProwlarr = async () => {
+    setAutoSyncingProwlarr(true);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/prowlarr/sync`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || 'Could not sync Prowlarr sources.');
+        return;
+      }
+      if (Array.isArray(data.providers)) setProviders(data.providers);
+      flashStatus(`Synced ${data.syncedCount ?? 0} Prowlarr source(s) into WLauncher!`);
+    } catch {
+      setError('Could not reach local Prowlarr engine.');
+    } finally {
+      setAutoSyncingProwlarr(false);
+    }
+  };
+
+  const handleInstallProwlarrIndexer = async (entry: ProwlarrCatalogEntry) => {
+    setBusyIndexerDef(entry.definitionName);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/prowlarr/install-indexer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ definitionName: entry.definitionName }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || `Failed to install ${entry.name}.`);
+        return;
+      }
+      if (Array.isArray(data.providers)) setProviders(data.providers);
+      flashStatus(`Installed & activated "${entry.name}" from Prowlarr!`);
+      await Promise.all([fetchProwlarrStatus(), fetchProwlarrCatalog(prowlarrQuery, prowlarrPrivacy)]);
+    } catch {
+      setError(`Could not install ${entry.name}.`);
+    } finally {
+      setBusyIndexerDef(null);
+    }
+  };
+
+  const handleRemoveProwlarrIndexer = async (entry: ProwlarrCatalogEntry) => {
+    if (!entry.installedId) return;
+    setBusyIndexerDef(entry.definitionName);
+    setError(null);
+    try {
+      const res = await fetch(`${base}/api/prowlarr/indexer/${entry.installedId}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || `Failed to remove ${entry.name}.`);
+        return;
+      }
+      if (Array.isArray(data.providers)) setProviders(data.providers);
+      flashStatus(`Removed "${entry.name}" from Prowlarr.`);
+      await Promise.all([fetchProwlarrStatus(), fetchProwlarrCatalog(prowlarrQuery, prowlarrPrivacy)]);
+    } catch {
+      setError(`Could not remove ${entry.name}.`);
+    } finally {
+      setBusyIndexerDef(null);
     }
   };
 
@@ -214,7 +339,34 @@ export function TorrentsPanel({
   useEffect(() => {
     void fetchProviders();
     void fetchTorrents();
-  }, [serverUrl]);
+    if (isLocalHost) {
+      void fetchProwlarrStatus();
+    }
+  }, [serverUrl, isLocalHost]);
+
+  // Poll Prowlarr status while downloading / extracting / starting
+  useEffect(() => {
+    if (!isLocalHost || subTab !== 'sources') return;
+    void fetchProwlarrStatus();
+    if (
+      prowlarrStatus &&
+      (prowlarrStatus.state === 'downloading' ||
+        prowlarrStatus.state === 'extracting' ||
+        prowlarrStatus.state === 'starting')
+    ) {
+      const timer = window.setInterval(() => void fetchProwlarrStatus(), 1500);
+      return () => window.clearInterval(timer);
+    }
+  }, [isLocalHost, subTab, prowlarrStatus?.state]);
+
+  // Load Prowlarr source catalog whenever Sources tab is open and Prowlarr is ready
+  useEffect(() => {
+    if (!isLocalHost || subTab !== 'sources' || prowlarrStatus?.state !== 'ready') return;
+    const t = window.setTimeout(() => {
+      void fetchProwlarrCatalog(prowlarrQuery, prowlarrPrivacy);
+    }, 180);
+    return () => window.clearTimeout(t);
+  }, [isLocalHost, subTab, prowlarrStatus?.state, prowlarrQuery, prowlarrPrivacy]);
 
   // Reset provider dropdown if the selected provider gets disabled or deleted
   useEffect(() => {
@@ -1521,11 +1673,224 @@ export function TorrentsPanel({
             )}
           </div>
 
-          {/* Prowlarr / Jackett 1-Click Auto-Sync */}
+          {/* Built-In Prowlarr Auto-Installer & In-App Source Store (Browse & Install 600+ Indexers!) */}
           {isLocalHost && (
+            <div className="p-5 rounded-2xl wl-bg-panel border space-y-4 shadow-lg">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div>
+                  <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Server className="w-4 h-4 wl-accent-text" />
+                    Prowlarr Built-In Source Store
+                  </h4>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {prowlarrStatus?.message ||
+                      'Automatically downloads & runs Prowlarr in the background so you can browse and install torrent sources right inside WLauncher.'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  {prowlarrStatus?.state === 'ready' ? (
+                    <>
+                      <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                        Prowlarr Ready · {prowlarrStatus.installedCount} installed
+                      </span>
+                      <button
+                        type="button"
+                        disabled={autoSyncingProwlarr}
+                        onClick={() => void handleAutoSyncProwlarr()}
+                        className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/18 border border-white/12 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${autoSyncingProwlarr ? 'animate-spin' : ''}`} />
+                        {autoSyncingProwlarr ? 'Syncing...' : 'Sync All'}
+                      </button>
+                    </>
+                  ) : prowlarrStatus?.state === 'downloading' ||
+                    prowlarrStatus?.state === 'extracting' ||
+                    prowlarrStatus?.state === 'starting' ? (
+                    <span className="text-[11px] font-bold px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/35 text-amber-300 flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      {prowlarrStatus.state === 'downloading'
+                        ? `Downloading ${prowlarrStatus.progress}%`
+                        : prowlarrStatus.state === 'extracting'
+                          ? 'Extracting...'
+                          : 'Starting Prowlarr...'}
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleInstallProwlarrApp()}
+                      className="px-3.5 py-1.5 rounded-lg wl-btn-accent text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download &amp; Start Prowlarr
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(prowlarrStatus?.state === 'downloading' ||
+                prowlarrStatus?.state === 'extracting' ||
+                prowlarrStatus?.state === 'starting') && (
+                <div className="space-y-1.5">
+                  <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.max(4, prowlarrStatus.progress || 10)}%`,
+                        backgroundColor: 'var(--wl-accent)',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {prowlarrStatus?.state === 'ready' && (
+                <div className="space-y-3 pt-2 border-t border-white/10">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <div className="relative flex-1">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={prowlarrQuery}
+                        onChange={(e) => setProwlarrQuery(e.target.value)}
+                        placeholder="Browse Prowlarr sources (e.g. Nyaa, AnimeTosho, 1337x, YTS, EZTV, TorrentGalaxy)..."
+                        className="w-full wl-bg-input border focus:border-white/30 rounded-xl pl-9 pr-3 py-2 text-xs text-white outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {[
+                        { id: 'public', label: 'Public' },
+                        { id: 'all', label: 'All' },
+                        { id: 'semi-private', label: 'Semi-Private' },
+                        { id: 'private', label: 'Private' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setProwlarrPrivacy(opt.id as 'public' | 'all' | 'semi-private' | 'private')
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border cursor-pointer transition ${
+                            prowlarrPrivacy === opt.id
+                              ? 'wl-btn-accent border-transparent'
+                              : 'wl-bg-input text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl wl-bg-input border divide-y divide-white/5 max-h-80 overflow-y-auto">
+                    {loadingCatalog && prowlarrCatalog.length === 0 ? (
+                      <div className="p-6 flex items-center justify-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="w-4 h-4 animate-spin wl-accent-text" />
+                        Loading Prowlarr source catalog...
+                      </div>
+                    ) : prowlarrCatalog.length === 0 ? (
+                      <div className="p-6 text-center text-xs text-slate-500">
+                        No Prowlarr sources matched &ldquo;{prowlarrQuery}&rdquo;.
+                      </div>
+                    ) : (
+                      prowlarrCatalog.map((entry) => {
+                        const isInstalled = Boolean(entry.installedId);
+                        const isBusy = busyIndexerDef === entry.definitionName;
+                        return (
+                          <div
+                            key={entry.definitionName}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] transition"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-bold text-white">{entry.name}</span>
+                                <span
+                                  className={`text-[10px] uppercase font-semibold px-1.5 py-0.5 rounded ${
+                                    entry.privacy === 'public'
+                                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                      : 'bg-white/10 text-slate-300'
+                                  }`}
+                                >
+                                  {entry.privacy}
+                                </span>
+                                {entry.language && (
+                                  <span className="text-[10px] text-slate-400 font-mono">
+                                    {entry.language}
+                                  </span>
+                                )}
+                              </div>
+                              {entry.description && (
+                                <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                                  {entry.description}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {isInstalled ? (
+                                <>
+                                  <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-[11px] font-bold text-emerald-300 flex items-center gap-1">
+                                    <Check className="w-3 h-3" />
+                                    Installed
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleRemoveProwlarrIndexer(entry)}
+                                    className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                                    title={`Uninstall ${entry.name} from Prowlarr`}
+                                  >
+                                    {isBusy ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleInstallProwlarrIndexer(entry)}
+                                  className="px-3 py-1 rounded-lg wl-btn-accent disabled:opacity-50 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  {isBusy ? (
+                                    <Loader2 className="w-3 h-3 animate-spin" />
+                                  ) : (
+                                    <Plus className="w-3.5 h-3.5" />
+                                  )}
+                                  Install
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-500">
+                    <span>
+                      Showing {prowlarrCatalog.length} of {prowlarrCatalogTotal} Prowlarr torrent sources
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowManualBridge((v) => !v)}
+                      className="text-slate-400 hover:text-white underline cursor-pointer"
+                    >
+                      {showManualBridge ? 'Hide Jackett / Manual API Key Sync' : 'Using Jackett or Custom API Key?'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Optional Manual Prowlarr / Jackett API Key Bridge */}
+          {isLocalHost && (showManualBridge || prowlarrStatus?.state !== 'ready') && (
             <form
               onSubmit={handleSyncBridge}
-              className="p-5 rounded-2xl bg-[#121521] border border-cyan-500/25 space-y-3"
+              className="p-5 rounded-2xl bg-[#121521] border border-white/10 space-y-3"
             >
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>

@@ -7,7 +7,7 @@
 **Watch Anime & Movies Together. Host Locally, Invite Anywhere.**
 
 <p>
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/VERSION-v0.1.0-0ea5e9?style=for-the-badge&logo=github" alt="Version v0.1.0" /></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/VERSION-v1.0.0-0ea5e9?style=for-the-badge&logo=github" alt="Version v1.0.0" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/LICENSE-MIT-22c55e?style=for-the-badge" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/PLATFORMS-WEB%20%7C%20WIN11%20%7C%20ANDROID-8b5cf6?style=for-the-badge" alt="Platforms" />
   <img src="https://img.shields.io/badge/PRS-WELCOME-10b981?style=for-the-badge" alt="PRs Welcome" />
@@ -79,7 +79,7 @@ Your **Host PC** serves the UI, media streams (via HTTP `206` Range or FFmpeg re
 
 Pre-built installers are published automatically on the **[GitHub Releases](../../releases)** page whenever a `v*` tag is pushed:
 
-- **Windows 11:** Download `WLauncher_0.1.0_x64-setup.exe` (or `.msi`)
+- **Windows 11:** Download `WLauncher_1.0.0_x64-setup.exe` (or `.msi`)
 - **Android:** Download `WLauncher-android.apk` (enable *Install from unknown sources* on Android) — or open any host link in Chrome and tap **Add to Home Screen**
 - **Web / Self-Host from Source:** Follow the Quick Start below
 

@@ -245,6 +245,28 @@ export interface TailscaleStatus {
   message?: string;
 }
 
+export interface ProwlarrStatus {
+  installed: boolean;
+  running: boolean;
+  state: 'not-installed' | 'downloading' | 'extracting' | 'starting' | 'ready' | 'error';
+  progress: number;
+  hasApiKey: boolean;
+  installedCount: number;
+  url: string;
+  message?: string;
+}
+
+export interface ProwlarrCatalogEntry {
+  definitionName: string;
+  name: string;
+  description: string;
+  language: string;
+  privacy: 'public' | 'semi-private' | 'private' | string;
+  infoLink?: string;
+  installedId?: number;
+  enabled?: boolean;
+}
+
 export interface ServerInfo {
   appName: string;
   version: string;

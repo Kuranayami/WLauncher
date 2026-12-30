@@ -50,7 +50,7 @@ function isCapacitorAndroid(): boolean {
 
 export function getAppBuildMeta() {
   return {
-    version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0',
+    version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.0.0',
     commit: typeof __APP_COMMIT__ !== 'undefined' ? __APP_COMMIT__ : 'dev',
     buildTime: typeof __APP_BUILD_TIME__ !== 'undefined' ? __APP_BUILD_TIME__ : '',
   };
@@ -159,7 +159,7 @@ async function fetchLatestUpdate(): Promise<{
       }>;
     };
 
-    const tagName = release.tag_name || 'v0.1.0';
+    const tagName = release.tag_name || 'v1.0.0';
     const assets = release.assets || [];
     const targetAsset = isDesktop
       ? assets.find((a) => a.name.endsWith('-setup.exe')) || assets.find((a) => a.name.endsWith('.exe'))

@@ -17,7 +17,7 @@ function getBuildCommit(): string {
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   define: {
-    __APP_VERSION__: JSON.stringify('0.1.0'),
+    __APP_VERSION__: JSON.stringify('1.0.0'),
     __APP_COMMIT__: JSON.stringify(getBuildCommit()),
     __APP_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
   },

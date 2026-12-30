@@ -2,6 +2,18 @@
 
 All notable changes to **WLauncher** are documented in this file.
 
+## [v1.0.0] — Major Streaming Engine, Prowlarr Store & Tailscale Release
+
+### Added
+- **Shared Multi-Tier ABR VOD HLS Engine:** Transcodes once per room with a 64 MB RAM LRU segment cache + 2-worker FFmpeg pool so both host and remote friends watch in identical 1080p High quality with 60–180s buffer and instant seeking.
+- **Built-In Portable Prowlarr Auto-Downloader & In-App Source Store:** Automatically downloads, extracts, and starts portable Prowlarr on Windows 11 (zero admin prompt) and lets you browse, 1-click install, and uninstall 600+ Prowlarr torrent sources directly inside **Torrents → Sources**.
+- **1-Click Tailscale Auto-Setup & Direct P2P Links:** Detects Tailscale status, installs via `winget` / Play Store, opens browser sign-in, displays your permanent `100.x.y.z` link + **Share PC with Friend** shortcut, and adds self-healing keepalives/auto-reconnect for public Serveo/Cloudflare tunnels.
+- **1-Click In-App Updater:** Silent in-place Windows 11 `.exe` upgrade with live `%` progress and auto-relaunch, plus direct Android APK download.
+- **Theater & Discovery Enhancements:** Cinema Focus Mode (`T`), Picture-in-Picture (`P`), `+85s OP` skip (`S`), Live Engine Stats HUD (`I`), Keyboard Shortcuts (`?`), custom profile picture uploads, Tagalog & English Dub verified Discover tabs, and flat zero-gradient dark UI.
+
+### Fixed
+- Full-stack stability, sync, WebRTC, security, Windows process-tree shutdown, and Android edge-to-edge / HTML5 fullscreen fixes.
+
 ## [v0.1.0] — Initial Cross-Platform Release
 
 ### Added
